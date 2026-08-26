@@ -1,0 +1,22 @@
+# .NET
+bin/
+obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.cache
+*.DotSettings.user
+
+# Rider
+.idea/
+
+# Build artifacts
+*.nupkg
+*.snupkg
+*.ps1
+
+# OS
+.DS_Store
+Thumbs.db
