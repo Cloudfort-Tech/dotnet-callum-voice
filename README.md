@@ -10,6 +10,7 @@ All **microphone capture**, **audio playback**, **WebSocket connection**, **mult
 - [Architecture](#architecture)
 - [File Structure](#file-structure)
 - [Communication Protocol](#communication-protocol)
+- [Documented entry point — `Cloudfort.Callum`](#documented-entry-point--cloudfortcallum)
 - [Supported Platforms](#supported-platforms)
   - [.NET MAUI (Android / iOS / Windows)](#1-net-maui)
   - [WPF (Windows)](#2-wpf-windows)
@@ -104,6 +105,30 @@ ws(s)://{server}/ws?room=__lobby__&peer={peerId}&api_key={apiKey}
 
 ### Binary Message (Audio) — Packet Format
 
+**Protocol v2 (default).** One framing on both carriers — an authenticated UDP
+datagram and a WebSocket binary frame — which is what lets a UDP peer talk to a
+WebSocket peer in the same room:
+
+```
+[1B magic=0xCF][1B version=0x02][1B type][1B roomLen][room][1B peerLen][peer][payload]
+audio payload: [4B big-endian seq][Opus packet | int16-LE mono PCM]
+types: 01 handshake 02 audio 03 spatial 04 ping 05 pong 06 bye 07 ack 08 error
+```
+
+Room/peer ids are UTF-8 bytes clamped to 255 on a code-point boundary. The same
+three hex vectors (audio / spatial / ping) are asserted by the Go relay and every
+other SDK, so a byte-compatibility regression shows up as a failing test rather
+than as silent interop drift. `VoiceConfig.UseProtocolV2 = false` opts out.
+
+The frame is sized for the codec a room falls back to, not the one it prefers:
+`CallumProtocol.MaxPayloadBytes` is 8192 (header ≤ 515, frame ≤ 8707), because 60 ms of
+48 kHz Int16 PCM is 5764 bytes on this framing while an Opus packet never exceeds 1275.
+Larger payloads are refused whole — never truncated, since half a PCM frame plays as
+noise rather than silence.
+
+**Legacy v1 (fallback).** A relay that predates v2 is still served on the same
+WebSocket:
+
 ```
 [1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data]
 ```
@@ -113,13 +138,48 @@ ws(s)://{server}/ws?room=__lobby__&peer={peerId}&api_key={apiKey}
 
 ---
 
+## Documented entry point — `Cloudfort.Callum`
+
+The snippet on `cloudfort.ir/docs/dotnet` is the whole API surface a caller needs
+(`Cloudfort/CallumClient.cs`):
+
+```csharp
+using Cloudfort.Callum;
+
+var client = new CallumClient("vc_live_YOUR_API_KEY");
+await client.JoinRoomAsync("meeting-room", cancellationToken);
+```
+
+`JoinRoomAsync` connects first if the lobby is not open yet, and the constructor
+picks the audio engine compiled for the running target — `AudioEngine` on
+`net10.0-android` / `-ios` / `-maccatalyst` / `-windows`. Nothing else to set up.
+
+Two explicit routes remain for hosts that bring their own engine (Unity, WPF, a
+headless recorder, DI):
+
+```csharp
+CallumClient.UseAudioEngine(() => new MyAudioEngine());          // process-wide
+var client = new CallumClient("vc_live_KEY", engineFromContainer); // per instance
+```
+
+The `netstandard2.1` asset carries no native capture (it is the Unity-facing one),
+so on that asset an engine must be supplied and the constructor says so instead of
+silently opening a mute session.
+
+Read-outs come from the negotiated session, not from constants: `Transport`
+(`"udp"`/`"websocket"`), `AudioCodec` (`"opus"`/`"pcm16"`), `Latency`/`LatencyMs`
+(measured round trip), `Peers`, `IsPeerSpeaking`, plus `PeerMoved` and
+`TransportDegraded` for the spatial and fallback paths.
+
+---
+
 ## Supported Platforms
 
 ### 1. .NET MAUI
 
 **Status: Fully supported — Production ready**
 
-The library is distributed as a **standalone NuGet package** (`Callum.Voice`) with no MAUI dependency. It only uses native platform APIs.
+The library is distributed as a **standalone NuGet package** (`Cloudfort.Callum`) with no MAUI dependency. It only uses native platform APIs.
 
 **Target Frameworks:**
 ```xml
@@ -141,7 +201,7 @@ The library is distributed as a **standalone NuGet package** (`Callum.Voice`) wi
 #### NuGet Installation
 
 ```bash
-dotnet add package Callum.Voice
+dotnet add package Cloudfort.Callum
 ```
 
 #### MAUI Example — Main Page
@@ -623,7 +683,7 @@ The library ships a `netstandard2.1` build that can be consumed by Unity (2021.2
 
 1. Install the NuGet package via [NuGetForUnity](https://github.com/GlitchEnzo/NuGetForUnity) or copy the DLLs manually:
    ```bash
-   dotnet add package Callum.Voice
+   dotnet add package Cloudfort.Callum
    ```
 2. Create a `UnityAudioEngine` class (see below)
 3. Use `VoiceClient` as you would on any other platform

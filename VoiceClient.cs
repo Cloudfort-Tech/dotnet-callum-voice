@@ -1,8 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Nodes;
+using Callum.Voice.Wire;
 
 namespace Callum.Voice;
 
@@ -30,6 +29,8 @@ public sealed class VoiceClient : IDisposable
     private int _reconnectAttempts;
     private string? _prevRoom;       // room to re-join after reconnect
     private bool _prevMicEnabled;    // mic state to restore after reconnect
+    private VoiceChannelV2? _v2;     // Opus + UDP data plane (protocol v2)
+    private readonly ConcurrentDictionary<string, (float X, float Y, float Z)> _peerPositions = new();
 
     // ── Peer tracking ───────────────────────────────────────────
     private readonly ConcurrentDictionary<string, PeerState> _peers = new();
@@ -52,6 +53,10 @@ public sealed class VoiceClient : IDisposable
     public event Action? SpeakerDisabled;
     public event Action<Exception>? Error;
     public event Action<VoiceClientState>? StateChanged;
+    /// <summary>The v2 upgrade or the UDP data plane did not come up; audio continues over WebSocket.</summary>
+    public event Action<string>? TransportDegraded;
+    /// <summary>A remote peer reported a new position in the spatial field.</summary>
+    public event Action<string, float, float, float>? PeerMoved;
 
     // ── Properties ──────────────────────────────────────────────
     public VoiceClientState State => _state;
@@ -72,6 +77,22 @@ public sealed class VoiceClient : IDisposable
         _audio = audioEngine ?? throw new ArgumentNullException(nameof(audioEngine));
         _audio.AudioCaptured += OnAudioCaptured;
         _audio.ErrorOccurred += msg => RaiseError(new Exception(msg));
+
+        if (_config.UseProtocolV2) AttachChannel();
+    }
+
+    /// <summary>
+    /// Create the v2 data plane. Recreated on every connect because the room
+    /// codec is negotiated per session.
+    /// </summary>
+    private void AttachChannel()
+    {
+        _v2?.Dispose();
+        var channel = new VoiceChannelV2(_config);
+        channel.PcmReady += HandlePeerAudio;
+        channel.PeerPositionChanged += OnPeerPositionChanged;
+        channel.ChannelDegraded += reason => TransportDegraded?.Invoke(reason);
+        _v2 = channel;
     }
 
     // ────────────────────────────────────────────────────────────
@@ -91,13 +112,15 @@ public sealed class VoiceClient : IDisposable
             var url = $"{scheme}://{_config.Server}/ws"
                       + $"?room=__lobby__"
                       + $"&peer={Uri.EscapeDataString(_config.PeerId)}"
-                      + $"&api_key={Uri.EscapeDataString(_config.ApiKey)}";
+                      + $"&api_key={Uri.EscapeDataString(_config.ApiKey)}"
+                      + _v2?.QueryParams;
 
             _ws = new ClientWebSocket();
             await _ws.ConnectAsync(new Uri(url), _cts.Token);
 
             SetState(VoiceClientState.Connected);
             _reconnectAttempts = 0;
+            if (_config.UseProtocolV2 && _v2 is null) AttachChannel();
             Connected?.Invoke();
 
             // Re-join room if we were in one before disconnect
@@ -133,6 +156,9 @@ public sealed class VoiceClient : IDisposable
     {
         _config.AutoReconnect = false; // prevent auto-reconnect
         Cleanup();
+        _v2?.Dispose();
+        _v2 = null;
+        _peerPositions.Clear();
         SetState(VoiceClientState.Disconnected);
         Disconnected?.Invoke();
     }
@@ -141,7 +167,9 @@ public sealed class VoiceClient : IDisposable
     // Room management
     // ────────────────────────────────────────────────────────────
 
-    public async Task JoinRoomAsync(string roomId)
+    public Task JoinRoomAsync(string roomId) => JoinRoomAsync(roomId, CancellationToken.None);
+
+    public async Task JoinRoomAsync(string roomId, CancellationToken ct)
     {
         if (_state < VoiceClientState.Connected)
             throw new InvalidOperationException("Not connected");
@@ -152,18 +180,34 @@ public sealed class VoiceClient : IDisposable
         // Start playback engine so we can receive audio
         _audio.StartPlayback();
 
+        _v2?.SetRoom(roomId);
+        _v2?.ClearPeers();
+        _peerPositions.Clear();
+
         // Tell the server we are joining
-        var joinObj = new JsonObject
+        var join = new StringBuilder("{\"type\":\"join\",\"room\":")
+            .Append(JsonFlat.Quote(roomId))
+            .Append(",\"peer\":").Append(JsonFlat.Quote(_config.PeerId))
+            .Append(",\"sampleRate\":").Append(_audio.SampleRate);
+        if (_v2 is not null)
         {
-            ["type"] = "join",
-            ["room"] = roomId,
-            ["peer"] = _config.PeerId,
-            ["sampleRate"] = _audio.SampleRate,
-        };
-        await SendTextAsync(joinObj.ToJsonString());
+            join.Append(",\"proto\":2")
+                .Append(",\"codec\":").Append(JsonFlat.Quote(_config.UseOpus ? "opus" : "pcm16"))
+                .Append(",\"frame_ms\":").Append(_config.OpusFrameMilliseconds)
+                .Append(",\"spatial\":").Append(_config.EnableSpatialAudio ? 1 : 0);
+        }
+        await SendTextAsync(join.Append('}').ToString());
 
         _currentRoom = roomId;
         SetState(VoiceClientState.InRoom);
+
+        // Announce v2 so the relay pins the room codec and hands back a UDP token
+        // even for clients that joined before this feature existed.
+        if (_v2 is not null)
+        {
+            try { await _v2.AnnounceAsync(SendTextAsync); }
+            catch (Exception ex) { RaiseError(ex); }
+        }
 
         // Start speaking detection timer
         _speakingTimer = new Timer(CheckSpeaking, null, 0, SpeakingThresholdCheckMs);
@@ -185,9 +229,12 @@ public sealed class VoiceClient : IDisposable
         foreach (var peerId in _peers.Keys)
         {
             _peers.TryRemove(peerId, out _);
+            _peerPositions.TryRemove(peerId, out _);
             PeerLeft?.Invoke(peerId);
         }
 
+        _v2?.ClearPeers();
+        _v2?.SetRoom(string.Empty);
         _audio.ClearPeers();
         _audio.StopPlayback();
 
@@ -257,6 +304,9 @@ public sealed class VoiceClient : IDisposable
         return true;
     }
 
+    /// <summary>Playback volume for remote audio (0.0–1.0; above 1.0 boosts where the engine allows).</summary>
+    public void SetPlaybackVolume(float volume) => _audio.SetPlaybackVolume(volume);
+
     // ────────────────────────────────────────────────────────────
     // WebSocket receive loop
     // ────────────────────────────────────────────────────────────
@@ -274,6 +324,19 @@ public sealed class VoiceClient : IDisposable
                 {
                     HandleClose(result.CloseStatus, result.CloseStatusDescription);
                     return;
+                }
+
+                if (result.MessageType == WebSocketMessageType.Text)
+                {
+                    var text = new StringBuilder();
+                    text.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                    while (!result.EndOfMessage)
+                    {
+                        result = await _ws.ReceiveAsync(buffer, ct);
+                        text.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                    }
+                    HandleControlMessage(text.ToString());
+                    continue;
                 }
 
                 if (result.MessageType == WebSocketMessageType.Binary)
@@ -300,12 +363,44 @@ public sealed class VoiceClient : IDisposable
     }
 
     // ────────────────────────────────────────────────────────────
+    // Control channel (JSON)
+    // ────────────────────────────────────────────────────────────
+
+    private void HandleControlMessage(string json)
+    {
+        if (_v2 is not null && _v2.OnControlText(json)) return;
+
+        // Legacy control messages the lobby server has always sent.
+        var msg = JsonFlat.Parse(json);
+        if (!msg.IsValid) return;
+        string? type = msg.GetString("type");
+
+        switch (type)
+        {
+            case "peer_left":
+            case "leave":
+                var gone = msg.GetString("peer");
+                if (gone is not null && _peers.TryRemove(gone, out _))
+                {
+                    _peerPositions.TryRemove(gone, out _);
+                    _v2?.ForgetPeer(gone);
+                    _audio.RemovePeer(gone);
+                    PeerLeft?.Invoke(gone);
+                }
+                break;
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────
     // Packet parsing  – matches Go server format
-    // [1B RoomLen][RoomID][1B PeerLen][PeerID][AudioData]
+    // v2: [1B magic=0xCF][1B ver][1B type][1B roomLen][room][1B peerLen][peer][payload]
+    // v1: [1B RoomLen][RoomID][1B PeerLen][PeerID][AudioData]
     // ────────────────────────────────────────────────────────────
 
     private void HandleBinaryMessage(byte[] data)
     {
+        if (_v2 is not null && _v2.TryHandleBinary(data)) return;
+
         if (data.Length < 4) return;
 
         int roomLen = data[0];
@@ -337,8 +432,52 @@ public sealed class VoiceClient : IDisposable
             PeerJoined?.Invoke(peerId);
         }
 
+        samples = ApplySpatialMix(peerId, samples);
+
         _audio.EnqueuePeerAudio(peerId, samples);
         _peers[peerId].Enqueue(samples);
+    }
+
+    /// <summary>
+    /// Pan and attenuate a peer's stream against the local listener position. The
+    /// engine receives mono, so distance and azimuth are applied to the samples
+    /// themselves — a peer behind you arrives quieter, not merely quieter in the mix.
+    /// </summary>
+    private short[] ApplySpatialMix(string peerId, short[] samples)
+    {
+        if (!_config.EnableSpatialAudio || _v2 is null) return samples;
+        if (!_peerPositions.TryGetValue(peerId, out var pos)) return samples;
+
+        var gains = _v2.GainsFor(pos.X, pos.Y, pos.Z);
+        if (gains.Left >= 0.999f && gains.Right >= 0.999f) return samples;
+
+        // 0.5 = dead centre of the stereo field the engine renders.
+        float factor = (gains.Left + gains.Right) * 0.5f;
+        if (factor <= 0.001f) return new short[samples.Length];
+
+        var mixed = new short[samples.Length];
+        for (int i = 0; i < samples.Length; i++)
+        {
+            int v = (int)(samples[i] * factor);
+            mixed[i] = (short)(v > short.MaxValue ? short.MaxValue : v < short.MinValue ? short.MinValue : v);
+        }
+        return mixed;
+    }
+
+    private void OnPeerPositionChanged(string peerId, float x, float y, float z)
+    {
+        _peerPositions[peerId] = (x, y, z);
+        PeerMoved?.Invoke(peerId, x, y, z);
+    }
+
+    /// <summary>
+    /// Place the local listener in the room. Remote peers mix their audio against
+    /// this position, so moving away from a speaker makes them quieter.
+    /// </summary>
+    public Task SetLocalPositionAsync(float x, float y, float z, float gain = 1f)
+    {
+        if (_v2 is null) return Task.CompletedTask;
+        return _v2.PublishPositionAsync(x, y, z, gain, SendBinaryAsync);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -379,16 +518,66 @@ public sealed class VoiceClient : IDisposable
     }
 
     // ────────────────────────────────────────────────────────────
-    // Audio capture → WebSocket
+    // Audio capture → data plane
     // ────────────────────────────────────────────────────────────
 
     private void OnAudioCaptured(short[] samples)
     {
-        if (!_micEnabled || _ws?.State != WebSocketState.Open) return;
+        if (!_micEnabled) return;
+
+        // v2: Opus + noise gate, UDP when bound, otherwise the same framing on
+        // the control socket. This is the path that carries ~3 kbps instead of
+        // 768 kbps of raw PCM.
+        if (_v2 is not null && _v2.Active)
+        {
+            if (_ws?.State != WebSocketState.Open && !_v2.HasUdp) return;
+            _ = _v2.TrySendCaptured(samples, SendBinaryAsync);
+            return;
+        }
+
+        if (_ws?.State != WebSocketState.Open) return;
 
         var bytes = new byte[samples.Length * 2];
         Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
         _ = SendBinaryAsync(bytes);
+    }
+
+    // ────────────────────────────────────────────────────────────
+    // v2 surface: transport, latency, codec
+    // ────────────────────────────────────────────────────────────
+
+    /// <summary>"udp" when the authenticated data plane is up, otherwise "websocket".</summary>
+    public string Transport => _v2?.TransportName ?? "websocket";
+
+    /// <summary>"opus" once the room codec is negotiated, otherwise "pcm16".</summary>
+    public string AudioCodec => _v2?.CodecName ?? "pcm16";
+
+    /// <summary>Measured round-trip time to the relay, or <see cref="TimeSpan.Zero"/> before the first sample.</summary>
+    public TimeSpan Latency => _v2?.Latency ?? TimeSpan.Zero;
+
+    /// <summary>True when audio is travelling over UDP rather than the WebSocket control channel.</summary>
+    public bool IsUsingUdp => _v2?.HasUdp == true;
+
+    /// <summary>Current microphone gate level (RMS, 0–1).</summary>
+    public double MicrophoneLevel => _v2?.Gate.LastLevel ?? 0;
+
+    /// <summary>Audio frames the sequence numbers say never arrived, across all peers.</summary>
+    public long PacketsLost => _v2?.PacketsLost ?? 0;
+
+    /// <summary>Gap frames the decoder filled, from in-band FEC where the sender carried it.</summary>
+    public long FramesConcealed => _v2?.FramesConcealed ?? 0;
+
+    /// <summary>Force the noise gate open or closed at runtime (default follows <see cref="VoiceConfig.EnableNoiseGate"/>).</summary>
+    public void SetNoiseGateEnabled(bool enabled)
+    {
+        if (_v2 is not null) _v2.Gate.Enabled = enabled;
+    }
+
+    /// <summary>Ask the relay for a fresh UDP token / re-measure the round trip.</summary>
+    public Task RefreshTransportAsync()
+    {
+        if (_v2 is null) return Task.CompletedTask;
+        return _v2.MeasureLatencyAsync(SendTextAsync);
     }
 
     // ────────────────────────────────────────────────────────────
@@ -519,6 +708,9 @@ public sealed class VoiceClient : IDisposable
     {
         _config.AutoReconnect = false;
         Cleanup();
+        _v2?.Dispose();
+        _v2 = null;
+        _peerPositions.Clear();
         _audio.AudioCaptured -= OnAudioCaptured;
     }
 
