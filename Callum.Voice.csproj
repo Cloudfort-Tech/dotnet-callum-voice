@@ -30,12 +30,24 @@
 		<PackageId>Cloudfort.Callum</PackageId>
 		<Version>0.1.0</Version>
 		<Title>Callum Voice</Title>
-		<Description>Cross-platform voice chat SDK for .NET MAUI and Unity. Real-time voice communication over WebSocket with platform-specific audio engines (Android, iOS, MacCatalyst, Windows).</Description>
+		<Description>Cross-platform voice chat SDK for .NET MAUI and Unity. Protocol v2: Opus (Concentus) with in-band FEC and DTX over a token-authenticated UDP data plane, with WebSocket fallback and platform-specific audio engines (Android, iOS, MacCatalyst, Windows). One TransportMode switch decides whether audio rides UDP or WebSocket.</Description>
 		<Authors>Cloudfort</Authors>
 		<Copyright>Cloudfort</Copyright>
 		<PackageProjectUrl>https://cloudfort.ir</PackageProjectUrl>
 		<PackageIcon>callum.jpg</PackageIcon>
-		<PackageTags>voip,call,video call,voice call,voice,chat,voice-chat,voice chat</PackageTags>
+		<PackageTags>voip,call,video call,voice call,voice,chat,voice-chat,voice chat,opus,udp,spatial-audio</PackageTags>
+		<!-- nuget.org rejects a package with no license metadata (NU5128). The expression form
+		     is required for the gallery's license badge; a file alone is legacy. -->
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+		<!-- Explicit URL, and PublishRepositoryUrl stays off: this working copy's origin is a
+		     personal repo, and Source Link would embed it into a public package. -->
+		<RepositoryUrl>https://github.com/Cloudfort-Tech/dotnet-callum-voice</RepositoryUrl>
+		<RepositoryType>git</RepositoryType>
+		<PublishRepositoryUrl>false</PublishRepositoryUrl>
+		<!-- Also stops Source Link from stamping this working copy's own commit into
+		     AssemblyInformationalVersion, which would publish an id from the personal
+		     repo (the nuspec <repository commit> and the DLL version string). -->
+		<EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
