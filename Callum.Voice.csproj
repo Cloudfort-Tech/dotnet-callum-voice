@@ -1,4 +1,9 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<!-- TreatAsLocalProperty: an IDE publish (e.g. Rider's "Publish to folder") passes
+     PublishTrimmed=true as a *global* MSBuild property, which otherwise cannot be overridden
+     from inside a project and leaks into every TargetFramework inner build below - including
+     netstandard2.1, where trimming is unsupported and the SDK fails with NETSDK1124.
+     Declaring the knobs as local makes the guard PropertyGroup further down win. -->
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="PublishTrimmed;IsTrimmable;EnableTrimAnalyzer">
 
 	<PropertyGroup>
 		<TargetFrameworks>net10.0-android</TargetFrameworks>
@@ -23,7 +28,7 @@
 		<!-- The docs advertise `dotnet add package Cloudfort.Callum`; without an explicit
 		     PackageId the assembly name (Callum.Voice) would be used instead. -->
 		<PackageId>Cloudfort.Callum</PackageId>
-		<Version>0.0.2</Version>
+		<Version>0.1.0</Version>
 		<Title>Callum Voice</Title>
 		<Description>Cross-platform voice chat SDK for .NET MAUI and Unity. Real-time voice communication over WebSocket with platform-specific audio engines (Android, iOS, MacCatalyst, Windows).</Description>
 		<Authors>Cloudfort</Authors>
@@ -51,8 +56,22 @@
 	  </None>
 	</ItemGroup>
 
+	<!-- ContextCompat / NotificationCompat are used by the Android audio engine and foreground
+	     service. The version must match what Microsoft.Maui.Controls brings in (currently
+	     1.16.0.3, together with Xamarin.AndroidX.Core.Core.Ktx 1.16.0.3): pinning a newer Core
+	     leaves core-ktx behind, and androidx.core >= 1.17 moved the Kotlin extension classes out
+	     of core-ktx, so R8 fails with "Type androidx.core.animation.AnimatorKt... is defined
+	     multiple times". Bump both together when MAUI's AndroidX set moves up. -->
+	<!-- Trimming analyzers/publishing only exist for .NET Core 3.0+; the Unity/netstandard leg
+	     must never inherit them from a caller's global properties. -->
+	<PropertyGroup Condition="'$(TargetFrameworkIdentifier)' != '.NETCoreApp'">
+		<PublishTrimmed>false</PublishTrimmed>
+		<IsTrimmable>false</IsTrimmable>
+		<EnableTrimAnalyzer>false</EnableTrimAnalyzer>
+	</PropertyGroup>
+
 	<ItemGroup Condition="'$(TargetFramework)' == 'net10.0-android'">
-	  <PackageReference Include="Xamarin.AndroidX.Core" Version="1.19.1" />
+	  <PackageReference Include="Xamarin.AndroidX.Core" Version="1.16.0.3" />
 	</ItemGroup>
 
 </Project>

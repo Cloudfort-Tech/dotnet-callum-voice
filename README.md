@@ -173,6 +173,53 @@ Read-outs come from the negotiated session, not from constants: `Transport`
 
 ---
 
+## Transport mode: UDP or WebSocket/TCP
+
+One switch decides which carrier protocol-v2 audio travels on. It does not change what is on
+the wire: the `0xCF` v2 frame is byte-identical on both carriers, which is exactly why a UDP
+peer and a WebSocket peer hear each other in the same room. Only the socket changes.
+
+| `TransportMode` | UDP socket | Audio while UDP is not up | How a missing UDP plane reads |
+|---|---|---|---|
+| `Auto` (default) | bound when the relay issues `udp_token` | falls back to the WebSocket | `TransportDegraded` event |
+| `WebSocket` | never opened, even when a token is issued | carried on the WebSocket | — |
+| `Udp` | required | **not carried**: frames are refused, not silently downgraded | refused frames counted in `FramesRefused`, plus a degraded event naming the mode |
+
+Three doors, one policy:
+
+```csharp
+// 1. the variable
+var config = new VoiceConfig
+{
+    Server = "callem.cloudfort.ir",
+    ApiKey = "vc_live_YOUR_API_KEY",
+    PeerId = "player-1",
+    TransportMode = TransportMode.Udp,
+    UdpHostOverride = "194.62.43.188", // empty = the host the relay advertises
+    UdpPortOverride = 1111,            // 0 = the port the relay advertises
+};
+var client = new VoiceClient(config, audioEngine);
+
+// 2. different object construction
+var callum = new CallumClient("vc_live_YOUR_API_KEY", transportMode: TransportMode.Udp);
+
+// 3. at runtime — applies on the next join, never tears down a live session
+callum.SetTransportMode(TransportMode.Udp, "194.62.43.188", 1111);
+```
+
+Why the override exists: a deployment can serve the WebSocket control plane behind a domain
+and a reverse proxy while UDP only answers on the machine's public address. The relay then
+advertises a host datagrams never reach, and `Auto` quietly degrades to TCP; the override pins
+the endpoint that really answers (`194.62.43.188:1111` in this deployment). Where no UDP path
+exists at all, `TransportMode.WebSocket` is the honest choice instead of a fallback.
+
+`Transport` reports the carrier that won, and in `Udp` mode `FramesRefused` is the answer to
+"why does the room hear nothing" — a non-zero count means the plane never came up, not that the
+mic is muted. Unity exposes the same three fields as an Inspector dropdown plus two override
+fields on `CallemBehaviour`.
+
+---
+
 ## Supported Platforms
 
 ### 1. .NET MAUI
@@ -899,6 +946,19 @@ public class VoiceChatManager : MonoBehaviour
 | `EchoCancellation` | `bool` | `true` | Echo cancellation |
 | `NoiseSuppression` | `bool` | `true` | Noise suppression |
 | `AutoGainControl` | `bool` | `true` | Automatic gain control |
+| `UseProtocolV2` | `bool` | `true` | Negotiate v2 (Opus + authenticated UDP); `false` keeps legacy PCM-over-WebSocket framing |
+| `TransportMode` | `TransportMode` | `Auto` | Which carrier audio uses: `Auto` / `WebSocket` / `Udp` — see [Transport mode](#transport-mode-udp-or-websockettcp) |
+| `UdpHostOverride` | `string` | `""` | Pin the UDP host instead of the relay's advertised one (proxied control plane) |
+| `UdpPortOverride` | `int` | `0` | Pin the UDP port; `0` = advertised |
+| `UseOpus` | `bool` | `true` | Opus instead of raw Int16 PCM |
+| `OpusFrameMilliseconds` | `int` | `20` | 2.5 / 5 / 10 / 20 / 40 / 60 |
+| `OpusBitrate` | `int` | `24000` | Encoder target bitrate (bits/s) |
+| `OpusComplexity` | `int` | `10` | 0–10 |
+| `EnableOpusDtx` / `EnableOpusFec` | `bool` | `true` | Silence compression / in-band forward error correction |
+| `ExpectedPacketLossPercent` | `int` | `15` | Loss assumed by the encoder |
+| `EnableNoiseGate` / `NoiseGateThreshold` / `NoiseGateHangover` | `bool` / `float` / `TimeSpan` | `true` / `0.012` / `220ms` | Pre-encoder gate |
+| `EnableSpatialAudio` / `SpatialMinDistance` / `SpatialMaxDistance` | `bool` / `float` / `float` | `true` / `1` / `60` | Per-peer position and falloff, in metres |
+| `UdpHandshakeTimeoutSeconds` | `int` | `5` | How long to wait for the UDP handshake |
 
 ---
 

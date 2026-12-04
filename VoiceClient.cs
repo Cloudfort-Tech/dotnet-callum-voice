@@ -558,6 +558,14 @@ public sealed class VoiceClient : IDisposable
     /// <summary>True when audio is travelling over UDP rather than the WebSocket control channel.</summary>
     public bool IsUsingUdp => _v2?.HasUdp == true;
 
+    /// <summary>
+    /// Audio frames the client refused to put on the WebSocket control connection because
+    /// <see cref="VoiceConfig.TransportMode"/> required UDP and none was up. Non-zero on a
+    /// UDP-only session means "the transport, not the microphone" — see
+    /// <see cref="TransportDegraded"/> for the reason.
+    /// </summary>
+    public long FramesRefused => _v2?.FramesRefused ?? 0;
+
     /// <summary>Current microphone gate level (RMS, 0–1).</summary>
     public double MicrophoneLevel => _v2?.Gate.LastLevel ?? 0;
 

@@ -44,6 +44,16 @@ namespace Callum.Voice
         const long StatsReportIntervalTicks = TimeSpan.TicksPerSecond * 2;
         Task? _binding;
 
+        // ── Transport-mode bookkeeping ──────────────────────────────
+        // The switch itself lives on VoiceConfig so it can be flipped per session;
+        // these counters are what makes a required-but-missing UDP plane visible
+        // instead of merely quiet.
+        long _bindAttempts;
+        string _lastBindHost = string.Empty;
+        int _lastBindPort;
+        long _framesRefused;
+        long _udpOutageAnnounced;
+
         public VoiceChannelV2(VoiceConfig config)
         {
             _config = config;
@@ -63,6 +73,30 @@ namespace Callum.Voice
         public bool Active { get; private set; }
         public bool HasUdp => _udp?.IsBound == true;
         public string TransportName => HasUdp ? "udp" : "websocket";
+
+        /// <summary>
+        /// The mode currently in force, read from the config on every decision so a
+        /// <c>SetTransportMode</c> between joins takes effect without rebuilding this
+        /// channel.
+        /// </summary>
+        public TransportMode Mode => _config.TransportMode;
+
+        /// <summary>
+        /// Audio frames dropped instead of put on the control connection because
+        /// <see cref="TransportMode.Udp"/> was required and no UDP plane was up. This
+        /// is the answer to "why does nobody hear me" on a UDP-only session.
+        /// </summary>
+        public long FramesRefused => Interlocked.Read(ref _framesRefused);
+
+        /// <summary>How many UDP bind attempts this channel has made (0 = the token was never acted on).</summary>
+        public int BindAttempts => (int)Interlocked.Read(ref _bindAttempts);
+
+        /// <summary>Host of the last bind attempt — the override when one is pinned, else the advertised host.</summary>
+        public string LastBindHost => _lastBindHost;
+
+        /// <summary>Port of the last bind attempt — the override when one is pinned, else the advertised port.</summary>
+        public int LastBindPort => _lastBindPort;
+
         /// <summary>Codec actually in use: the encoder the pinned room produced.</summary>
         public string CodecName => _encoder is null ? CallumProtocol.CodecPcm16 : CallumProtocol.CodecOpus;
 
@@ -136,6 +170,11 @@ namespace Callum.Voice
                     // The server renews a token before it expires, so a later push only needs to be
                     // remembered: re-binding a socket that already authenticated would drop audio for
                     // no benefit. Bind on the first token, or after an attempt that failed.
+                    //
+                    // WebSocket mode is the deliberate exception: the token is stored — the relay
+                    // keeps renewing it and the framing is unchanged — and never turned into a
+                    // socket, so no UDP port is ever opened or probed.
+                    if (_config.TransportMode == TransportMode.WebSocket) return true;
                     if (Volatile.Read(ref _udp) is null) _binding = TryBindUdpAsync();
                     return true;
 
@@ -196,11 +235,31 @@ namespace Callum.Voice
 
         async Task TryBindUdpAsync()
         {
-            if (string.IsNullOrEmpty(_udpToken) || string.IsNullOrEmpty(_udpHost) || _udpPort == 0) return;
+            // The endpoint actually used: a pinned host/port wins over what the relay
+            // advertised, because the measured deployment serves the control plane behind
+            // a domain and reverse proxy while UDP answers only on the raw public IP.
+            // Empty/0 override means "trust the relay".
+            string host = string.IsNullOrEmpty(_config.UdpHostOverride) ? _udpHost ?? string.Empty : _config.UdpHostOverride;
+            int port = _config.UdpPortOverride > 0 ? _config.UdpPortOverride : _udpPort;
+            bool required = _config.TransportMode == TransportMode.Udp;
+
+            if (string.IsNullOrEmpty(_udpToken) || string.IsNullOrEmpty(host) || port == 0)
+            {
+                // Nothing to bind to. On Auto that is simply "stay on WebSocket"; a caller
+                // that required UDP hears about it as soon as a frame is refused.
+                if (required) ReportUdpOutage("the relay issued no usable udp endpoint");
+                return;
+            }
             if (string.IsNullOrEmpty(_room) || string.IsNullOrEmpty(_config.PeerId)) return;
 
             var existing = Interlocked.Exchange(ref _udp, null);
             existing?.Dispose();
+
+            // Recorded before the first await so a caller (and the harness) can see the
+            // decision the moment the token is handled, without a live relay.
+            Interlocked.Increment(ref _bindAttempts);
+            _lastBindHost = host;
+            _lastBindPort = port;
 
             var channel = new UdpDataChannel();
             channel.AudioReceived += (peer, seq, frame, off, len) => HandleAudioPayload(peer, seq, frame, off, len);
@@ -210,20 +269,45 @@ namespace Callum.Voice
 
             try
             {
-                bool ok = await channel.BindAsync(_udpHost!, _udpPort, _udpToken!, _room, _config.PeerId,
+                bool ok = await channel.BindAsync(host, port, _udpToken!, _room, _config.PeerId,
                     CodecName, _config.OpusFrameMilliseconds, _config.EnableSpatialAudio,
                     TimeSpan.FromSeconds(_config.UdpHandshakeTimeoutSeconds)).ConfigureAwait(false);
 
-                if (ok) _udp = channel;
-                else channel.Dispose();
+                if (ok)
+                {
+                    _udp = channel;
+                    Interlocked.Exchange(ref _udpOutageAnnounced, 0); // re-armed for the next outage
+                }
+                else
+                {
+                    channel.Dispose();
+                    if (required) ReportUdpOutage("handshake to " + host + ":" + port + " did not complete");
+                }
             }
             catch (Exception ex)
             {
-                // A lost data plane is survivable: audio keeps flowing over the
-                // control connection in the exact same v2 framing.
+                // A lost data plane is survivable on Auto: audio keeps flowing over the
+                // control connection in the exact same v2 framing. On Udp it is not —
+                // nothing is sent, so the outage is announced rather than going quiet.
                 ChannelDegraded?.Invoke("udp bind failed: " + ex.Message);
                 channel.Dispose();
+                if (required) ReportUdpOutage("bind to " + host + ":" + port + " threw " + ex.Message);
             }
+        }
+
+        /// <summary>
+        /// Announce that UDP was required and is not carrying audio. The mode name is in
+        /// the reason because this is a configuration outcome, not a network accident: a
+        /// caller that asked for UDP and gets none has to be able to tell that apart from
+        /// an Auto session quietly riding WebSocket. Fires once per outage — the frame
+        /// counter carries the rest — and a successful bind re-arms it.
+        /// </summary>
+        void ReportUdpOutage(string detail)
+        {
+            long refused = Interlocked.Read(ref _framesRefused);
+            if (Interlocked.Exchange(ref _udpOutageAnnounced, 1) != 0) return;
+            ChannelDegraded?.Invoke("transport mode \"udp\" requires the UDP data plane: " + detail
+                + (refused > 0 ? ", " + refused + " audio frame(s) refused so far" : string.Empty));
         }
 
         // ── Binary frames ───────────────────────────────────────────
@@ -363,6 +447,20 @@ namespace Callum.Voice
             if (udp?.IsBound == true)
             {
                 await udp.SendAudioAsync(seq, frame, offset, count).ConfigureAwait(false);
+                return;
+            }
+
+            // Required-UDP: the control connection does not carry audio in this mode, so
+            // the frame is dropped where the caller can see it — counted, and announced
+            // once — instead of silently travelling over TCP. The sequence number still
+            // advances: a peer's decoder must not read a mode decision as packet loss.
+            if (_config.TransportMode == TransportMode.Udp)
+            {
+                Interlocked.Increment(ref _framesRefused);
+                ReportUdpOutage("no UDP data plane is up ("
+                    + (Interlocked.Read(ref _bindAttempts) == 0
+                        ? "no token acted on"
+                        : "bound to " + _lastBindHost + ":" + _lastBindPort + " is not up") + ")");
                 return;
             }
 

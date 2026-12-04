@@ -94,4 +94,25 @@ public sealed class VoiceConfig
 
     /// <summary>Seconds to wait for the UDP handshake before staying on WebSocket (default 5).</summary>
     public int UdpHandshakeTimeoutSeconds { get; set; } = 5;
+
+    /// <summary>
+    /// Which carrier the audio data plane uses: <c>Auto</c> binds UDP when the relay
+    /// offers a token and falls back to WebSocket silently, <c>WebSocket</c> never opens
+    /// a UDP socket even when a token is issued, <c>Udp</c> requires the UDP plane and
+    /// refuses to carry audio over the control connection (default <c>Auto</c>).
+    /// Flipping it changes the socket, never the v2 framing on the wire.
+    /// </summary>
+    public TransportMode TransportMode { get; set; } = TransportMode.Auto;
+
+    /// <summary>
+    /// Pin the UDP endpoint instead of using the host the relay advertises. Needed by
+    /// the real deployment shape where the control plane is served behind a domain /
+    /// reverse proxy while UDP only answers on the raw public IP (e.g.
+    /// "194.62.43.188"). Empty = use the advertised host. Applies whenever a bind is
+    /// allowed (<c>Auto</c> and <c>Udp</c>).
+    /// </summary>
+    public string UdpHostOverride { get; set; } = string.Empty;
+
+    /// <summary>UDP port pin; 0 = use the port the relay advertises.</summary>
+    public int UdpPortOverride { get; set; } = 0;
 }

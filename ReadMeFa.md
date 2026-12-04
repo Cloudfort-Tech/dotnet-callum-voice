@@ -113,6 +113,54 @@ ws(s)://{server}/ws?room=__lobby__&peer={peerId}&api_key={apiKey}
 
 ---
 
+## حالت انتقال: UDP یا WebSocket/TCP
+
+یک متغیر تعیین می‌کند صدای پروتکل v2 روی کدام carrier برود. این متغیر چیزی را که روی سیم
+است تغییر نمی‌دهد: قاب `0xCF` در هر دو carrier بایت‌به‌بایت یکسان است، و همین است که باعث
+می‌شود یک peer روی UDP و یک peer روی WebSocket در یک اتاق با هم صحبت کنند. فقط socket عوض
+می‌شود.
+
+| `TransportMode` | socket یو‌دی‌پی | صدا تا وقتی UDP بالا نیامده | نبودِ UDP چگونه گزارش می‌شود |
+|---|---|---|---|
+| `Auto` (پیش‌فرض) | با دریافت `udp_token` از رله باز می‌شود | به WebSocket می‌افتد | رویداد `TransportDegraded` |
+| `WebSocket` | هرگز باز نمی‌شود، حتی اگر token صادر شود | روی WebSocket می‌رود | — |
+| `Udp` | الزامی است | **فرستاده نمی‌شود**: قاب‌ها رد می‌شوند و بی‌صدا به TCP تبدیل نمی‌شود | شمارندهٔ `FramesRefused` + رویداد degraded که نام حالت را می‌گوید |
+
+سه راه برای تغییر، یک رفتار:
+
+```csharp
+// ۱. متغیر
+var config = new VoiceConfig
+{
+    Server = "callem.cloudfort.ir",
+    ApiKey = "vc_live_YOUR_API_KEY",
+    PeerId = "player-1",
+    TransportMode = TransportMode.Udp,
+    UdpHostOverride = "194.62.43.188", // خالی = همان host که رله اعلام می‌کند
+    UdpPortOverride = 1111,            // صفر = همان port اعلامی
+};
+var client = new VoiceClient(config, audioEngine);
+
+// ۲. شی‌سازی متفاوت
+var callum = new CallumClient("vc_live_YOUR_API_KEY", transportMode: TransportMode.Udp);
+
+// ۳. زمان اجرا — از join بعدی اعمال می‌شود و هرگز session زنده را نمی‌شکند
+callum.SetTransportMode(TransportMode.Udp, "194.62.43.188", 1111);
+```
+
+دلیل وجود override: در بعضی نصب‌ها control plane (WebSocket) پشت دامنه و reverse proxy
+است، ولی UDP فقط روی آدرس عمومی ماشین جواب می‌دهد. رله در آن حالت hostی را اعلام می‌کند که
+دیتاگرام به آن نمی‌رسد و `Auto` بی‌صدا به TCP برمی‌گردد؛ override آدرس واقعی را پین می‌کند
+(در این نصب `194.62.43.188:1111`). جایی که اصلاً مسیر UDP وجود ندارد،
+`TransportMode.WebSocket` انتخاب صادقانه است، نه یک fallback.
+
+`Transport` می‌گوید کدام carrier برنده شده، و در حالت `Udp` مقدار `FramesRefused` پاسخ این
+سوال است که «چرا اتاق چیزی نمی‌شنود» — عدد غیرصفر یعنی plane بالا نیامده، نه اینکه mic
+خاموش باشد. در یونیتی همین سه فیلد به‌صورت یک dropdown و دو فیلد override روی
+`CallemBehaviour` در Inspector در دسترس‌اند.
+
+---
+
 ## پلتفرم‌های پشتیبانی‌شده
 
 ### ۱. .NET MAUI
@@ -828,6 +876,19 @@ public class VoiceChatManager : MonoBehaviour
 | `EchoCancellation` | `bool` | `true` | حذف اکو |
 | `NoiseSuppression` | `bool` | `true` | حذف نویز |
 | `AutoGainControl` | `bool` | `true` | کنترل خودکار gain |
+| `UseProtocolV2` | `bool` | `true` | مذاکرهٔ v2 (Opus + UDP احرازهویت‌شده)؛ `false` = قاب قدیمی PCM روی WebSocket |
+| `TransportMode` | `TransportMode` | `Auto` | carrier صدا: `Auto` / `WebSocket` / `Udp` — بخش «حالت انتقال» |
+| `UdpHostOverride` | `string` | `""` | پین کردن host یو‌دی‌پی به‌جای آدرس اعلامی رله |
+| `UdpPortOverride` | `int` | `0` | پین کردن port؛ صفر = اعلامی |
+| `UseOpus` | `bool` | `true` | Opus به‌جای PCM خام Int16 |
+| `OpusFrameMilliseconds` | `int` | `20` | مقادیر مجاز: 2.5 / 5 / 10 / 20 / 40 / 60 |
+| `OpusBitrate` | `int` | `24000` | bitrate هدف encoder (bits/s) |
+| `OpusComplexity` | `int` | `10` | از 0 تا 10 |
+| `EnableOpusDtx` / `EnableOpusFec` | `bool` | `true` | فشرده‌سازی سکوت / FEC درون‌باندی |
+| `ExpectedPacketLossPercent` | `int` | `15` | درصد packet loss که encoder فرض می‌کند |
+| `EnableNoiseGate` / `NoiseGateThreshold` / `NoiseGateHangover` | `bool` / `float` / `TimeSpan` | `true` / `0.012` / `220ms` | گیت قبل از encoder |
+| `EnableSpatialAudio` / `SpatialMinDistance` / `SpatialMaxDistance` | `bool` / `float` / `float` | `true` / `1` / `60` | موقعیت هر peer و افت سطح، بر حسب متر |
+| `UdpHandshakeTimeoutSeconds` | `int` | `5` | مهلت handshake روی UDP |
 
 ---
 
@@ -861,7 +922,7 @@ public class VoiceChatManager : MonoBehaviour
 | **MAUI Android** | ✅ آماده | ✅ آماده | ❌ ندارد |
 | **MAUI iOS** | ✅ آماده | ✅ آماده | ❌ ندارد |
 | **MAUI Windows** | ✅ آماده | ✅ آماده | ❌ ندارد |
-| **WPF** | ✅ آماده | ✅ آماده | ❌ ندارد (WASAPI内置) |
+| **WPF** | ✅ آماده | ✅ آماده | ❌ ندارد (WASAPI داخلی) |
 | **Avalonia** | ✅ آماده | ✅ آماده | ⚠️ برای Linux/macOS |
 | **ASP.NET Core** | ❌ سمت سرور | ✅ آماده | ✅ HeadlessAudioEngine |
 | **Blazor WASM** | ✅ مرورگر | ✅ از طریق JS Interop | ✅ SDK جاوااسکریپت |

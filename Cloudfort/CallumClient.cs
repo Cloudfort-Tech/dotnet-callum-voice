@@ -15,6 +15,16 @@ namespace Cloudfort.Callum
     /// await client.JoinRoomAsync("meeting-room", cancellationToken);
     /// </code>
     ///
+    /// UDP or WebSocket/TCP for the audio itself is one switch —
+    /// <c>TransportMode</c> on the constructor, on <see cref="SetTransportMode"/> or
+    /// directly on <c>Config</c>:
+    ///
+    /// <code>
+    /// var client = new CallumClient("vc_live_YOUR_API_KEY", transportMode: TransportMode.Udp);
+    /// // UDP only answers on the raw public IP behind a proxied control plane: pin it.
+    /// client.SetTransportMode(TransportMode.Udp, "194.62.43.188", 1111);
+    /// </code>
+    ///
     /// On a platform target (net10.0-android / -ios / -maccatalyst / -windows) that
     /// snippet is the whole setup: the constructor picks the built-in
     /// <see cref="global::Callum.Voice.IAudioEngine"/> for the running OS.
@@ -65,9 +75,18 @@ namespace Cloudfort.Callum
         /// <param name="apiKey">Account API key (<c>vc_live_...</c>).</param>
         /// <param name="server">Relay host without scheme; defaults to <see cref="DefaultServer"/>.</param>
         /// <param name="peerId">Peer id; a stable one is required for reconnection. Random when omitted.</param>
+        /// <param name="config">Full configuration to use instead of building one from the arguments.</param>
+        /// <param name="transportMode">
+        /// The UDP/TCP switch: <c>Auto</c> (default) binds UDP when the relay offers a token
+        /// and falls back silently, <c>WebSocket</c> never opens a UDP socket, <c>Udp</c>
+        /// requires one and carries no audio over the control connection. An explicit value
+        /// here overrides a <paramref name="config"/> that says otherwise; <c>Auto</c> leaves
+        /// the config's own choice in place.
+        /// </param>
         public CallumClient(string apiKey, string? server = null, string? peerId = null,
-                            global::Callum.Voice.VoiceConfig? config = null)
-            : this(apiKey, null!, server, peerId, config)
+                            global::Callum.Voice.VoiceConfig? config = null,
+                            global::Callum.Voice.TransportMode transportMode = global::Callum.Voice.TransportMode.Auto)
+            : this(apiKey, null!, server, peerId, config, transportMode)
         {
         }
 
@@ -77,9 +96,11 @@ namespace Cloudfort.Callum
         /// A <c>null</c> engine (from the other overload) falls back to
         /// <see cref="UseAudioEngine"/> and then to the platform engine.
         /// </summary>
+        /// <param name="transportMode">The UDP/TCP switch; see the other constructor.</param>
         public CallumClient(string apiKey, global::Callum.Voice.IAudioEngine audioEngine,
                             string? server = null, string? peerId = null,
-                            global::Callum.Voice.VoiceConfig? config = null)
+                            global::Callum.Voice.VoiceConfig? config = null,
+                            global::Callum.Voice.TransportMode transportMode = global::Callum.Voice.TransportMode.Auto)
         {
             if (string.IsNullOrWhiteSpace(apiKey))
                 throw new ArgumentException("Callum API key is required (vc_live_...).", nameof(apiKey));
@@ -93,6 +114,11 @@ namespace Cloudfort.Callum
             };
 
             if (string.IsNullOrEmpty(_config.ApiKey)) _config.ApiKey = _apiKey;
+
+            // One assignment decides the data plane. Auto is the field default, so it only
+            // overrides a config that was left in a stricter mode by mistake.
+            if (transportMode != global::Callum.Voice.TransportMode.Auto)
+                _config.TransportMode = transportMode;
 
             var engine = (audioEngine ?? _engineFactory?.Invoke() ?? CreatePlatformEngine())
                 ?? throw new InvalidOperationException(
@@ -165,6 +191,38 @@ namespace Cloudfort.Callum
 
         /// <summary>"udp" or "websocket" — which plane the audio is actually on.</summary>
         public string Transport => _client.Transport;
+
+        /// <summary>
+        /// Audio frames refused because UDP was required and no UDP plane was up. The
+        /// explanation for a UDP-required room nobody hears you in; see
+        /// <see cref="TransportDegraded"/> for the reason it happened.
+        /// </summary>
+        public long FramesRefused => _client.FramesRefused;
+
+        /// <summary>
+        /// Flip the audio data plane between UDP and WebSocket/TCP. This writes the
+        /// configuration, so it takes hold on the next join (and on the relay's next token
+        /// renewal) and never tears down a live session by itself: the plane already
+        /// carrying audio keeps carrying it until the channel is rebuilt.
+        /// </summary>
+        /// <param name="mode">
+        /// <c>Auto</c> — UDP when the relay offers a token, silent WebSocket fallback;
+        /// <c>WebSocket</c> — never open a UDP socket; <c>Udp</c> — UDP required, no audio
+        /// over the control connection, and a missing plane is reported instead of hidden.
+        /// </param>
+        /// <param name="udpHostOverride">
+        /// Pin the UDP host regardless of what the relay advertises — the shape a proxied
+        /// control plane needs, where UDP only answers on the raw public IP. Empty = the
+        /// advertised host.
+        /// </param>
+        /// <param name="udpPortOverride">Pin the UDP port; 0 = the advertised port.</param>
+        public void SetTransportMode(global::Callum.Voice.TransportMode mode,
+                                     string udpHostOverride = "", int udpPortOverride = 0)
+        {
+            _config.TransportMode = mode;
+            _config.UdpHostOverride = string.IsNullOrEmpty(udpHostOverride) ? string.Empty : udpHostOverride.Trim();
+            _config.UdpPortOverride = udpPortOverride > 0 ? udpPortOverride : 0;
+        }
 
         /// <summary>"opus" or "pcm16" — the negotiated room codec.</summary>
         public string AudioCodec => _client.AudioCodec;
