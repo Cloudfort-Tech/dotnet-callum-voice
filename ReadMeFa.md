@@ -868,7 +868,7 @@ public class VoiceChatManager : MonoBehaviour
 | `Server` | `string` | — | آدرس سرور (مثال: `callem.cloudfort.ir`) |
 | `ApiKey` | `string` | — | کلید API (`vc_live_...`) |
 | `PeerId` | `string` | — | شناسه یکتای کاربر |
-| `UseTls` | `bool?` | `null` | استفاده از WSS (`null` = خودکار) |
+| `UseTls` | `bool?` | `null` | `null` یعنی WSS، مگر برای `localhost`، `*.local` و IP خالی. برای relay بدون TLS پشت دامنه `false` بگذارید |
 | `SampleRate` | `int` | `48000` | نرخ نمونه‌برداری (Hz) |
 | `AutoReconnect` | `bool` | `true` | اتصال مجدد خودکار |
 | `MaxReconnectAttempts` | `int` | `5` | حداکثر تلاش reconnect |

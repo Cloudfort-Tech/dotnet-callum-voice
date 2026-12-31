@@ -37,10 +37,20 @@ namespace Callum.Voice.Transport
         IPEndPoint _server = null!;
         uint _pingSeq;
         Timer? _keepalive;
+        int _failed;
+        int _disposed;
+        long _lastReceivedTicks;
+
+        /// <summary>The handshake is a single datagram, so it is repeated until it is answered.</summary>
+        static readonly TimeSpan HandshakeResend = TimeSpan.FromMilliseconds(700);
+
+        /// <summary>Every ping is answered; this long without any datagram means the path is gone.</summary>
+        static readonly TimeSpan SilenceLimit = TimeSpan.FromSeconds(25);
 
         public UdpDataChannel()
         {
-            _socket = new UdpClient(AddressFamily.InterNetwork);
+            // Bound from the start: receiving begins before the first send would bind it.
+            _socket = new UdpClient(0, AddressFamily.InterNetwork);
             _socket.Client.ReceiveBufferSize = 256 * 1024;
         }
 
@@ -57,7 +67,9 @@ namespace Callum.Voice.Transport
 
             var addresses = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
             if (addresses.Length == 0) throw new InvalidOperationException($"dns: no A record for {host}");
-            _server = new IPEndPoint(MapToIPv4(addresses[0]), port);
+            // The socket is IPv4: a real IPv6 address cannot be mapped onto it.
+            var address = Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses[0];
+            _server = new IPEndPoint(MapToIPv4(address), port);
 
             var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _handshakeResult = tcs;
@@ -75,19 +87,41 @@ namespace Callum.Voice.Transport
                 .Append("\"client_ts_ns\":").Append((DateTime.UtcNow - UnixEpoch).Ticks * 100)
                 .Append('}');
 
-            await SendAsync(CallumProtocol.Encode(CallumProtocol.TypeHandshake, room, peerId,
-                Encoding.UTF8.GetBytes(hs.ToString()))).ConfigureAwait(false);
+            var handshake = CallumProtocol.Encode(CallumProtocol.TypeHandshake, room, peerId,
+                Encoding.UTF8.GetBytes(hs.ToString()));
 
-            _keepalive = new Timer(_ => _ = KeepaliveAsync(), null,
-                TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+            var deadline = DateTime.UtcNow + timeout;
+            while (!tcs.Task.IsCompleted && Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _failed) == 0)
+            {
+                var left = deadline - DateTime.UtcNow;
+                if (left <= TimeSpan.Zero) break;
+                await SendAsync(handshake).ConfigureAwait(false);
+                await Task.WhenAny(tcs.Task, Task.Delay(left < HandshakeResend ? left : HandshakeResend)).ConfigureAwait(false);
+            }
 
-            bool ok = await Task.WhenAny(tcs.Task, Task.Delay(timeout)) == tcs.Task && await tcs.Task.ConfigureAwait(false);
+            bool ok = Volatile.Read(ref _failed) == 0 && tcs.Task.IsCompleted && await tcs.Task.ConfigureAwait(false);
             if (!ok)
             {
-                Failed?.Invoke("udp handshake timed out");
-                IsBound = false;
+                Fail("udp handshake timed out");
+                return false;
             }
-            return ok;
+
+            Interlocked.Exchange(ref _lastReceivedTicks, DateTime.UtcNow.Ticks);
+            _keepalive = new Timer(_ => _ = KeepaliveAsync(), null,
+                TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+            return true;
+        }
+
+        /// <summary>
+        /// Take the channel out of service and say why, once. A channel that was closed
+        /// on purpose has not failed.
+        /// </summary>
+        void Fail(string reason)
+        {
+            IsBound = false;
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (Interlocked.Exchange(ref _failed, 1) != 0) return;
+            Failed?.Invoke(reason);
         }
 
         TaskCompletionSource<bool>? _handshakeResult;
@@ -96,6 +130,11 @@ namespace Callum.Voice.Transport
         async Task KeepaliveAsync()
         {
             if (!IsBound) return;
+            if (DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastReceivedTicks) > SilenceLimit.Ticks)
+            {
+                Fail("udp went silent");
+                return;
+            }
             try
             {
                 uint seq = ++_pingSeq;
@@ -106,7 +145,7 @@ namespace Callum.Voice.Transport
             }
             catch (Exception ex)
             {
-                Failed?.Invoke("udp keepalive failed: " + ex.Message);
+                Fail("udp keepalive failed: " + ex.Message);
             }
         }
 
@@ -118,17 +157,23 @@ namespace Callum.Voice.Transport
                 {
                     while (!_cts.IsCancellationRequested)
                     {
-                        var result = await _socket.ReceiveAsync().ConfigureAwait(false);
+                        UdpReceiveResult result;
+                        try { result = await _socket.ReceiveAsync().ConfigureAwait(false); }
+                        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
+                        {
+                            // Windows reports an ICMP answer to an earlier send here; the socket is fine.
+                            continue;
+                        }
+                        Interlocked.Exchange(ref _lastReceivedTicks, DateTime.UtcNow.Ticks);
                         if (!CallumProtocol.TryDecode(result.Buffer, out var pkt)) continue;
                         Handle(pkt);
                     }
                 }
                 catch (ObjectDisposedException) { }
-                catch (SocketException) { }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    Failed?.Invoke("udp receive failed: " + ex.Message);
+                    Fail("udp receive failed: " + ex.Message);
                 }
             }, _cts.Token);
         }
@@ -170,7 +215,9 @@ namespace Callum.Voice.Transport
 
                 case CallumProtocol.TypeError:
                     string msg = Encoding.UTF8.GetString(pkt.Payload);
-                    Failed?.Invoke(msg);
+                    // After the handshake this means the relay no longer knows the session:
+                    // nothing sent here is heard any more.
+                    Fail(msg);
                     var pending = Interlocked.Exchange(ref _handshakeResult, null);
                     pending?.TrySetResult(false);
                     break;
@@ -184,7 +231,7 @@ namespace Callum.Voice.Transport
             uint be = seq;
             for (int i = 3; i >= 0; i--) { payload[i] = (byte)(be & 0xFF); be >>= 8; }
             Array.Copy(frame, offset, payload, CallumProtocol.SeqHeaderBytes, count);
-            return SendAsync(CallumProtocol.Encode(CallumProtocol.TypeAudio, _room, _peer, payload));
+            return SendOrFailAsync(CallumProtocol.Encode(CallumProtocol.TypeAudio, _room, _peer, payload));
         }
 
         public Task SendSpatialAsync(float x, float y, float z, float gain)
@@ -192,7 +239,7 @@ namespace Callum.Voice.Transport
             if (!IsBound) return Task.CompletedTask;
             var ci = System.Globalization.CultureInfo.InvariantCulture;
             string json = $"{{\"x\":{x.ToString("0.####", ci)},\"y\":{y.ToString("0.####", ci)},\"z\":{z.ToString("0.####", ci)},\"gain\":{gain.ToString("0.###", ci)}}}";
-            return SendAsync(CallumProtocol.Encode(CallumProtocol.TypeSpatial, _room, _peer, Encoding.UTF8.GetBytes(json)));
+            return SendOrFailAsync(CallumProtocol.Encode(CallumProtocol.TypeSpatial, _room, _peer, Encoding.UTF8.GetBytes(json)));
         }
 
         async Task SendAsync(byte[] packet)
@@ -200,16 +247,25 @@ namespace Callum.Voice.Transport
             await _socket.SendAsync(packet, packet.Length, _server).ConfigureAwait(false);
         }
 
+        async Task SendOrFailAsync(byte[] packet)
+        {
+            try { await SendAsync(packet).ConfigureAwait(false); }
+            catch (Exception ex) { Fail("udp send failed: " + ex.Message); }
+        }
+
         public void Close()
         {
             if (!IsBound) return;
             IsBound = false;
-            try { _ = SendAsync(CallumProtocol.Encode(CallumProtocol.TypeBye, _room, _peer, Array.Empty<byte>())); }
+            var bye = CallumProtocol.Encode(CallumProtocol.TypeBye, _room, _peer, Array.Empty<byte>());
+            try { _socket.Client.SendTo(bye, _server); }
             catch { /* best effort */ }
         }
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Close();
             _keepalive?.Dispose();
             _cts.Cancel();
             _socket.Close();

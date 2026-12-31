@@ -14,7 +14,7 @@ public sealed class VoiceConfig
     /// <summary>Unique identifier for this peer / user.</summary>
     public string PeerId { get; set; } = string.Empty;
 
-    /// <summary>Use WSS (TLS) instead of WS. Auto-detected when <c>null</c>.</summary>
+    /// <summary>Use WSS (TLS) instead of WS. <c>null</c> means WSS, except for localhost, *.local and bare IP addresses.</summary>
     public bool? UseTls { get; set; }
 
     /// <summary>Audio sample rate in Hz (default 48 000).</summary>
