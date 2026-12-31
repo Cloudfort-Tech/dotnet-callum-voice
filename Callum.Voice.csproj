@@ -28,7 +28,7 @@
 		<!-- The docs advertise `dotnet add package Cloudfort.Callum`; without an explicit
 		     PackageId the assembly name (Callum.Voice) would be used instead. -->
 		<PackageId>Cloudfort.Callum</PackageId>
-		<Version>0.1.0</Version>
+		<Version>0.1.1</Version>
 		<Title>Callum Voice</Title>
 		<Description>Cross-platform voice chat SDK for .NET MAUI and Unity. Protocol v2: Opus (Concentus) with in-band FEC and DTX over a token-authenticated UDP data plane, with WebSocket fallback and platform-specific audio engines (Android, iOS, MacCatalyst, Windows). One TransportMode switch decides whether audio rides UDP or WebSocket.</Description>
 		<Authors>Cloudfort</Authors>
