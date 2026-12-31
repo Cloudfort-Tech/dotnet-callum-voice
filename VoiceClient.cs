@@ -27,6 +27,14 @@ public sealed class VoiceClient : IDisposable
     private bool _micEnabled;
     private bool _speakerEnabled;
     private int _reconnectAttempts;
+    // Counts connections: work that carries an older number belongs to a socket that was
+    // already given up on and must not touch the current one.
+    private int _connectionId;
+    private volatile bool _mayReconnect;             // false after Disconnect() or a refused key
+    private CancellationTokenSource? _reconnectWait;
+    private Task? _connecting;
+    private readonly object _connectionLock = new();
+    private readonly SemaphoreSlim _sendLock = new(1, 1); // ClientWebSocket allows one send at a time
     private string? _prevRoom;       // room to re-join after reconnect
     private bool _prevMicEnabled;    // mic state to restore after reconnect
     private VoiceChannelV2? _v2;     // Opus + UDP data plane (protocol v2)
@@ -60,7 +68,8 @@ public sealed class VoiceClient : IDisposable
 
     // ── Properties ──────────────────────────────────────────────
     public VoiceClientState State => _state;
-    public bool IsConnected => _state >= VoiceClientState.Connected;
+    // Reconnecting comes after InRoom in the enum but has no usable connection.
+    public bool IsConnected => _state is VoiceClientState.Connected or VoiceClientState.InRoom;
     public bool IsInRoom => _state == VoiceClientState.InRoom;
     public bool IsMicEnabled => _micEnabled;
     public bool IsSpeakerEnabled => _speakerEnabled;
@@ -87,74 +96,132 @@ public sealed class VoiceClient : IDisposable
     /// </summary>
     private void AttachChannel()
     {
-        _v2?.Dispose();
+        var previous = _v2;
         var channel = new VoiceChannelV2(_config);
+        if (previous is not null) channel.Gate.Enabled = previous.Gate.Enabled; // may be set at runtime
         channel.PcmReady += HandlePeerAudio;
         channel.PeerPositionChanged += OnPeerPositionChanged;
         channel.ChannelDegraded += reason => TransportDegraded?.Invoke(reason);
         _v2 = channel;
+        previous?.Dispose();
     }
 
     // ────────────────────────────────────────────────────────────
     // Connection
     // ────────────────────────────────────────────────────────────
 
-    public async Task ConnectAsync(CancellationToken ct = default)
+    /// <summary>
+    /// Connect to the relay. <paramref name="ct"/> limits the connection attempt only; use
+    /// <see cref="Disconnect"/> to end an established session.
+    /// </summary>
+    public Task ConnectAsync(CancellationToken ct = default)
     {
-        if (_state >= VoiceClientState.Connected) return;
+        lock (_connectionLock)
+        {
+            if (IsConnected) return Task.CompletedTask;
+            if (_connecting is { IsCompleted: false }) return _connecting;
 
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        SetState(VoiceClientState.Connecting);
+            // Called while a reconnect is waiting, this simply runs it now.
+            _reconnectWait?.Cancel();
+            _reconnectWait = null;
+            if (_state != VoiceClientState.Reconnecting) _reconnectAttempts = 0;
+            _mayReconnect = true;
+            return _connecting = OpenAsync(ct);
+        }
+    }
+
+    private async Task OpenAsync(CancellationToken ct)
+    {
+        // A retry stays Reconnecting until it succeeds or the attempts run out.
+        if (_state != VoiceClientState.Reconnecting) SetState(VoiceClientState.Connecting);
+
+        int id = Interlocked.Increment(ref _connectionId);
+        var cts = new CancellationTokenSource();
+        var ws = new ClientWebSocket();
+        ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+#if NET9_0_OR_GREATER
+        // Without this a connection lost to a network change looks open for minutes.
+        ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(20);
+#endif
+        _cts = cts;
+        _ws = ws;
 
         try
         {
-            var scheme = ResolveScheme();
-            var url = $"{scheme}://{_config.Server}/ws"
+            // Per connection: the room codec and the UDP token belong to one session.
+            if (_config.UseProtocolV2) AttachChannel();
+
+            var url = $"{ResolveScheme()}://{_config.Server}/ws"
                       + $"?room=__lobby__"
                       + $"&peer={Uri.EscapeDataString(_config.PeerId)}"
                       + $"&api_key={Uri.EscapeDataString(_config.ApiKey)}"
                       + _v2?.QueryParams;
 
-            _ws = new ClientWebSocket();
-            await _ws.ConnectAsync(new Uri(url), _cts.Token);
-
-            SetState(VoiceClientState.Connected);
-            _reconnectAttempts = 0;
-            if (_config.UseProtocolV2 && _v2 is null) AttachChannel();
-            Connected?.Invoke();
-
-            // Re-join room if we were in one before disconnect
-            if (_prevRoom is not null)
-            {
-                var room = _prevRoom;
-                var restoreMic = _prevMicEnabled;
-                _prevRoom = null;
-                _prevMicEnabled = false;
-                try
-                {
-                    await JoinRoomAsync(room);
-                    if (restoreMic)
-                        await EnableMicAsync();
-                }
-                catch (Exception ex)
-                {
-                    RaiseError(ex);
-                }
-            }
-
-            _ = ReceiveLoopAsync(_cts.Token);
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct, cts.Token);
+            await ws.ConnectAsync(new Uri(url), attempt.Token);
         }
         catch (Exception ex)
         {
-            SetState(VoiceClientState.Disconnected);
-            RaiseError(ex);
+            if (id == Volatile.Read(ref _connectionId))
+            {
+                if (ct.IsCancellationRequested) _mayReconnect = false;
+                if (IsRefusedKey(ex))
+                {
+                    _mayReconnect = false;
+                    AuthFailed?.Invoke("Authentication failed");
+                }
+                RaiseError(ex);
+                HandleDisconnect(id);
+            }
             throw;
+        }
+
+        if (id != Volatile.Read(ref _connectionId))
+            throw new OperationCanceledException("Disconnected while connecting");
+
+        SetState(VoiceClientState.Connected);
+        _reconnectAttempts = 0;
+        Connected?.Invoke();
+        _ = ReceiveLoopAsync(ws, id, cts.Token);
+
+        // Re-join room if we were in one before disconnect
+        if (_prevRoom is { } room)
+        {
+            var restoreMic = _prevMicEnabled;
+            _prevRoom = null;
+            _prevMicEnabled = false;
+            try
+            {
+                await JoinRoomAsync(room);
+                if (restoreMic)
+                    await EnableMicAsync();
+            }
+            catch (Exception ex)
+            {
+                RaiseError(ex);
+            }
+        }
+    }
+
+    /// <summary>How ClientWebSocket words an upgrade the relay answered with 401 or 403.</summary>
+    private static bool IsRefusedKey(Exception ex)
+        => ex is WebSocketException && (ex.Message.Contains("'401'") || ex.Message.Contains("'403'"));
+
+    private void StopReconnecting()
+    {
+        lock (_connectionLock)
+        {
+            _mayReconnect = false;
+            _reconnectWait?.Cancel();
+            _reconnectWait = null;
         }
     }
 
     public void Disconnect()
     {
-        _config.AutoReconnect = false; // prevent auto-reconnect
+        StopReconnecting();
+        _prevRoom = null;
+        _prevMicEnabled = false;
         Cleanup();
         _v2?.Dispose();
         _v2 = null;
@@ -171,11 +238,14 @@ public sealed class VoiceClient : IDisposable
 
     public async Task JoinRoomAsync(string roomId, CancellationToken ct)
     {
-        if (_state < VoiceClientState.Connected)
+        if (!IsConnected)
             throw new InvalidOperationException("Not connected");
 
-        if (_currentRoom is not null)
-            await LeaveRoomAsync();
+        // The join itself moves this peer on the relay, so no separate leave is sent.
+        if (_currentRoom is not null) ExitRoom();
+
+        // "In the room" before the join is sent: the relay's refusal can arrive at once.
+        _currentRoom = roomId;
 
         // Start playback engine so we can receive audio
         _audio.StartPlayback();
@@ -194,12 +264,11 @@ public sealed class VoiceClient : IDisposable
             join.Append(",\"proto\":2")
                 .Append(",\"codec\":").Append(JsonFlat.Quote(_config.UseOpus ? "opus" : "pcm16"))
                 .Append(",\"frame_ms\":").Append(_config.OpusFrameMilliseconds)
-                .Append(",\"spatial\":").Append(_config.EnableSpatialAudio ? 1 : 0);
+                .Append(",\"spatial\":").Append(_config.EnableSpatialAudio ? "true" : "false");
         }
-        await SendTextAsync(join.Append('}').ToString());
-
-        _currentRoom = roomId;
         SetState(VoiceClientState.InRoom);
+        int connection = Volatile.Read(ref _connectionId);
+        await SendTextAsync(join.Append('}').ToString());
 
         // Announce v2 so the relay pins the room codec and hands back a UDP token
         // even for clients that joined before this feature existed.
@@ -209,13 +278,25 @@ public sealed class VoiceClient : IDisposable
             catch (Exception ex) { RaiseError(ex); }
         }
 
+        // Refused, left or disconnected while the messages were on their way.
+        if (connection != Volatile.Read(ref _connectionId) || _currentRoom != roomId) return;
+
         // Start speaking detection timer
+        _speakingTimer?.Dispose();
         _speakingTimer = new Timer(CheckSpeaking, null, 0, SpeakingThresholdCheckMs);
 
         RoomJoined?.Invoke(roomId);
     }
 
     public async Task LeaveRoomAsync()
+    {
+        if (_currentRoom is null) return;
+        ExitRoom();
+        // Otherwise the relay keeps the seat and goes on sending the room's audio.
+        await SendTextAsync("{\"type\":\"leave\"}");
+    }
+
+    private void ExitRoom()
     {
         if (_currentRoom is null) return;
 
@@ -311,63 +392,70 @@ public sealed class VoiceClient : IDisposable
     // WebSocket receive loop
     // ────────────────────────────────────────────────────────────
 
-    private async Task ReceiveLoopAsync(CancellationToken ct)
+    private async Task ReceiveLoopAsync(ClientWebSocket ws, int id, CancellationToken ct)
     {
         var buffer = new byte[8192];
         try
         {
-            while (!ct.IsCancellationRequested && _ws?.State == WebSocketState.Open)
+            while (id == Volatile.Read(ref _connectionId) && ws.State == WebSocketState.Open)
             {
-                var result = await _ws.ReceiveAsync(buffer, ct);
+                var result = await ws.ReceiveAsync(buffer, ct);
 
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    HandleClose(result.CloseStatus, result.CloseStatusDescription);
-                    return;
+                    if (id == Volatile.Read(ref _connectionId))
+                        HandleClose(result.CloseStatus, result.CloseStatusDescription);
+                    break;
                 }
 
-                if (result.MessageType == WebSocketMessageType.Text)
+                // Accumulate fragmented messages
+                var type = result.MessageType;
+                var data = new MemoryStream();
+                data.Write(buffer, 0, result.Count);
+                while (!result.EndOfMessage)
                 {
-                    var text = new StringBuilder();
-                    text.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
-                    while (!result.EndOfMessage)
-                    {
-                        result = await _ws.ReceiveAsync(buffer, ct);
-                        text.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
-                    }
-                    HandleControlMessage(text.ToString());
-                    continue;
-                }
-
-                if (result.MessageType == WebSocketMessageType.Binary)
-                {
-                    // Accumulate fragmented frames
-                    var data = new MemoryStream();
+                    result = await ws.ReceiveAsync(buffer, ct);
                     data.Write(buffer, 0, result.Count);
-                    while (!result.EndOfMessage)
-                    {
-                        result = await _ws.ReceiveAsync(buffer, ct);
-                        data.Write(buffer, 0, result.Count);
-                    }
-                    HandleBinaryMessage(data.ToArray());
                 }
+                if (id != Volatile.Read(ref _connectionId)) break;
+
+                if (type == WebSocketMessageType.Text) HandleControlMessage(Encoding.UTF8.GetString(data.ToArray()));
+                else HandleBinaryMessage(data.ToArray());
             }
         }
         catch (OperationCanceledException) { /* expected on disconnect */ }
-        catch (WebSocketException ex)
+        catch (Exception ex)
         {
-            RaiseError(ex);
+            if (id == Volatile.Read(ref _connectionId)) RaiseError(ex);
         }
 
-        HandleDisconnect();
+        HandleDisconnect(id);
     }
 
     // ────────────────────────────────────────────────────────────
     // Control channel (JSON)
     // ────────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// The relay refused a join (room full, room limit of the plan). The client is already
+    /// "in" that room locally, so undo it instead of leaving the app in a silent room.
+    /// </summary>
+    private bool HandleJoinRefused(string json)
+    {
+        if (!json.Contains("\"error\"")) return false;
+        var msg = JsonFlat.Parse(json);
+        if (!msg.IsValid || msg.GetString("type") != "error" || msg.GetString("request") != "join") return false;
+
+        string room = msg.GetString("room") ?? string.Empty;
+        if (room == _currentRoom) _ = LeaveRoomAsync();
+        RaiseError(new InvalidOperationException(
+            $"Could not join room '{room}': {msg.GetString("error") ?? "refused"}"));
+        return true;
+    }
+
     private void HandleControlMessage(string json)
     {
+        if (HandleJoinRefused(json)) return;
         if (_v2 is not null && _v2.OnControlText(json)) return;
 
         // Legacy control messages the lobby server has always sent.
@@ -592,24 +680,33 @@ public sealed class VoiceClient : IDisposable
     // Send helpers
     // ────────────────────────────────────────────────────────────
 
-    private async Task SendTextAsync(string text)
-    {
-        if (_ws?.State != WebSocketState.Open) return;
-        var bytes = Encoding.UTF8.GetBytes(text);
-        await _ws.SendAsync(bytes, WebSocketMessageType.Text, true, _cts?.Token ?? CancellationToken.None);
-    }
+    private Task SendTextAsync(string text)
+        => SendAsync(Encoding.UTF8.GetBytes(text), WebSocketMessageType.Text);
 
     private async Task SendBinaryAsync(byte[] data)
     {
-        if (_ws?.State != WebSocketState.Open) return;
         try
         {
-            await _ws.SendAsync(data, WebSocketMessageType.Binary, true, _cts?.Token ?? CancellationToken.None);
+            await SendAsync(data, WebSocketMessageType.Binary);
         }
         catch (Exception ex)
         {
             RaiseError(ex);
         }
+    }
+
+    private async Task SendAsync(byte[] data, WebSocketMessageType type)
+    {
+        var ws = _ws;
+        if (ws?.State != WebSocketState.Open) return;
+        await _sendLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            // A connection that ended while this waited is not an error of the message.
+            if (!ReferenceEquals(ws, _ws) || ws.State != WebSocketState.Open) return;
+            await ws.SendAsync(new ArraySegment<byte>(data), type, true, CancellationToken.None).ConfigureAwait(false);
+        }
+        finally { _sendLock.Release(); }
     }
 
     // ────────────────────────────────────────────────────────────
@@ -620,38 +717,80 @@ public sealed class VoiceClient : IDisposable
     {
         if (status is WebSocketCloseStatus.PolicyViolation or (WebSocketCloseStatus)4001)
         {
+            _mayReconnect = false;
             AuthFailed?.Invoke(description ?? "Authentication failed");
-            _config.AutoReconnect = false;
         }
     }
 
-    private void HandleDisconnect()
+    private void HandleDisconnect(int id)
     {
-        var wasConnected = _state >= VoiceClientState.Connected;
+        lock (_connectionLock)
+        {
+            if (id != Volatile.Read(ref _connectionId)) return;
+            Interlocked.Increment(ref _connectionId); // only one caller handles this loss
+        }
 
-        // Save state before cleanup so we can restore after reconnect
-        _prevRoom = _currentRoom;
-        _prevMicEnabled = _micEnabled;
+        bool wasLive = IsConnected;
+        bool wasRetrying = _state == VoiceClientState.Reconnecting;
+
+        // A failed attempt has no room of its own: keep the one to go back to.
+        if (_currentRoom is not null)
+        {
+            _prevRoom = _currentRoom;
+            _prevMicEnabled = _micEnabled;
+        }
 
         Cleanup();
 
-        if (!wasConnected) return;
-
-        SetState(VoiceClientState.Disconnected);
-        Disconnected?.Invoke();
-
-        if (_config.AutoReconnect && _reconnectAttempts < _config.MaxReconnectAttempts)
+        if (wasLive)
         {
-            _reconnectAttempts++;
-            SetState(VoiceClientState.Reconnecting);
-            Reconnecting?.Invoke(_reconnectAttempts);
-            _ = Task.Delay(_config.ReconnectDelay).ContinueWith(_ =>
+            SetState(VoiceClientState.Disconnected);
+            Disconnected?.Invoke();
+        }
+
+        CancellationToken wait = default;
+        bool retry;
+        lock (_connectionLock)
+        {
+            retry = (wasLive || wasRetrying) && _mayReconnect && _config.AutoReconnect
+                    && _reconnectAttempts < _config.MaxReconnectAttempts;
+            if (retry)
             {
-                ConnectAsync().ContinueWith(t =>
-                {
-                    if (t.IsFaulted) RaiseError(t.Exception?.InnerException ?? t.Exception!);
-                });
-            });
+                _reconnectAttempts++;
+                _reconnectWait = new CancellationTokenSource();
+                wait = _reconnectWait.Token;
+            }
+        }
+
+        if (!retry)
+        {
+            _prevRoom = null;
+            _prevMicEnabled = false;
+            SetState(VoiceClientState.Disconnected);
+            return;
+        }
+
+        SetState(VoiceClientState.Reconnecting);
+        Reconnecting?.Invoke(_reconnectAttempts);
+        _ = ReconnectAfterDelayAsync(wait);
+    }
+
+    private async Task ReconnectAfterDelayAsync(CancellationToken wait)
+    {
+        try
+        {
+            await Task.Delay(_config.ReconnectDelay, wait).ConfigureAwait(false);
+            Task attempt;
+            lock (_connectionLock)
+            {
+                if (wait.IsCancellationRequested) return;
+                attempt = _connecting = OpenAsync(CancellationToken.None);
+            }
+            await attempt.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Cancelled, or a failure that OpenAsync already reported and rescheduled.
         }
     }
 
@@ -661,6 +800,7 @@ public sealed class VoiceClient : IDisposable
 
     private void Cleanup()
     {
+        Interlocked.Increment(ref _connectionId); // the socket being closed no longer counts
         StopMic();
         _speakingTimer?.Dispose();
         _speakingTimer = null;
@@ -674,15 +814,30 @@ public sealed class VoiceClient : IDisposable
             PeerLeft?.Invoke(peerId);
         }
 
-        try { _ws?.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None).Wait(1000); } catch { }
-        _ws?.Dispose();
+        var ws = _ws;
+        var cts = _cts;
         _ws = null;
-
-        _cts?.Cancel();
-        _cts?.Dispose();
         _cts = null;
+        if (ws is not null) _ = CloseQuietlyAsync(ws, cts);
 
         _currentRoom = null;
+    }
+
+    /// <summary>Say goodbye off the caller's thread; cancelling first would abort the socket instead.</summary>
+    private static async Task CloseQuietlyAsync(ClientWebSocket ws, CancellationTokenSource? cts)
+    {
+        try
+        {
+            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                using var limit = new CancellationTokenSource(1000);
+                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", limit.Token).ConfigureAwait(false);
+            }
+        }
+        catch { /* best effort */ }
+        try { cts?.Cancel(); } catch { /* already disposed */ }
+        ws.Dispose();
+        cts?.Dispose();
     }
 
     private void StopMic()
@@ -700,7 +855,24 @@ public sealed class VoiceClient : IDisposable
     {
         if (_config.UseTls == true) return "wss";
         if (_config.UseTls == false) return "ws";
-        return "ws";
+        return DefaultsToTls(_config.Server) ? "wss" : "ws";
+    }
+
+    /// <summary>
+    /// TLS unless the relay is local or a bare IP address, which cannot have a public
+    /// certificate. The API key travels in the URL, so a named host must not default
+    /// to plain text.
+    /// </summary>
+    internal static bool DefaultsToTls(string server)
+    {
+        string host = (server ?? string.Empty).Trim().ToLowerInvariant();
+        int slash = host.IndexOf('/');
+        if (slash >= 0) host = host.Substring(0, slash);
+        if (host.StartsWith("[", StringComparison.Ordinal)) return false; // IPv6 literal
+        int colon = host.IndexOf(':');
+        if (colon >= 0) host = host.Substring(0, colon);
+        return !(host.Length == 0 || host == "localhost" || host.EndsWith(".local", StringComparison.Ordinal)
+            || System.Net.IPAddress.TryParse(host, out _));
     }
 
     private void SetState(VoiceClientState newState)
@@ -714,7 +886,7 @@ public sealed class VoiceClient : IDisposable
 
     public void Dispose()
     {
-        _config.AutoReconnect = false;
+        StopReconnecting();
         Cleanup();
         _v2?.Dispose();
         _v2 = null;

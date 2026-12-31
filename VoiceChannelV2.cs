@@ -44,6 +44,13 @@ namespace Callum.Voice
         const long StatsReportIntervalTicks = TimeSpan.TicksPerSecond * 2;
         Task? _binding;
 
+        // Counts data-plane attempts. A handshake that finishes after its room was left
+        // carries an old number and is closed instead of becoming the current plane.
+        readonly object _udpLock = new object();
+        int _udpEpoch = 1;
+        int _bindingEpoch;
+        int _codecMismatchAnnounced;
+
         // ── Transport-mode bookkeeping ──────────────────────────────
         // The switch itself lives on VoiceConfig so it can be flipped per session;
         // these counters are what makes a required-but-missing UDP plane visible
@@ -119,7 +126,24 @@ namespace Callum.Voice
         /// <summary>The relay refused the v2 upgrade or the data plane failed.</summary>
         public event Action<string>? ChannelDegraded;
 
-        public void SetRoom(string roomId) => _room = roomId ?? string.Empty;
+        public void SetRoom(string roomId)
+        {
+            string next = roomId ?? string.Empty;
+            if (next != _room) CloseUdp(); // that data plane was authenticated for the old room
+            _room = next;
+        }
+
+        void CloseUdp()
+        {
+            UdpDataChannel? existing;
+            lock (_udpLock)
+            {
+                _udpEpoch++;
+                existing = _udp;
+                _udp = null;
+            }
+            existing?.Dispose();
+        }
 
         /// <summary>
         /// Pin the negotiated codec. The room's first joiner decides it, so a late
@@ -170,12 +194,7 @@ namespace Callum.Voice
                     // The server renews a token before it expires, so a later push only needs to be
                     // remembered: re-binding a socket that already authenticated would drop audio for
                     // no benefit. Bind on the first token, or after an attempt that failed.
-                    //
-                    // WebSocket mode is the deliberate exception: the token is stored — the relay
-                    // keeps renewing it and the framing is unchanged — and never turned into a
-                    // socket, so no UDP port is ever opened or probed.
-                    if (_config.TransportMode == TransportMode.WebSocket) return true;
-                    if (Volatile.Read(ref _udp) is null) _binding = TryBindUdpAsync();
+                    _binding = TryBindUdpAsync();
                     return true;
 
                 case "hello_ack":
@@ -220,21 +239,29 @@ namespace Callum.Voice
         }
 
         /// <summary>Declares v2 intent so the relay pins the room codec and issues a UDP token.</summary>
-        public Task AnnounceAsync(Func<string, Task> sendText)
+        public async Task AnnounceAsync(Func<string, Task> sendText)
         {
             string hello = "{\"type\":\"hello\",\"proto\":2"
                 + ",\"codec\":" + JsonFlat.Quote(WantedCodecName)
                 + ",\"frame_ms\":" + _config.OpusFrameMilliseconds
-                + ",\"spatial\":" + (_config.EnableSpatialAudio ? 1 : 0)
+                + ",\"spatial\":" + (_config.EnableSpatialAudio ? "true" : "false")
                 + ",\"bitrate_bps\":" + _config.OpusBitrate
                 + ",\"client_ts_ns\":" + ((DateTime.UtcNow - UnixEpoch).Ticks * 100)
                 + "}";
             _sendControl = sendText;
-            return sendText(hello);
+            await sendText(hello).ConfigureAwait(false);
+
+            // The token usually arrives while the client is still in the lobby, so the join
+            // is what brings the data plane up. The relay waits for the join.
+            if (!string.IsNullOrEmpty(_udpToken)) _binding = TryBindUdpAsync();
         }
 
         async Task TryBindUdpAsync()
         {
+            // WebSocket mode: the token is stored and never turned into a socket, so no UDP
+            // port is ever opened or probed.
+            if (_config.TransportMode == TransportMode.WebSocket) return;
+
             // The endpoint actually used: a pinned host/port wins over what the relay
             // advertised, because the measured deployment serves the control plane behind
             // a domain and reverse proxy while UDP answers only on the raw public IP.
@@ -252,8 +279,17 @@ namespace Callum.Voice
             }
             if (string.IsNullOrEmpty(_room) || string.IsNullOrEmpty(_config.PeerId)) return;
 
-            var existing = Interlocked.Exchange(ref _udp, null);
-            existing?.Dispose();
+            int epoch;
+            string room = _room;
+            UdpDataChannel? dead;
+            lock (_udpLock)
+            {
+                if (HasUdp || _bindingEpoch == _udpEpoch) return;
+                epoch = _bindingEpoch = _udpEpoch;
+                dead = _udp; // failed earlier in this room
+                _udp = null;
+            }
+            dead?.Dispose();
 
             // Recorded before the first await so a caller (and the harness) can see the
             // decision the moment the token is handled, without a live relay.
@@ -265,23 +301,47 @@ namespace Callum.Voice
             channel.AudioReceived += (peer, seq, frame, off, len) => HandleAudioPayload(peer, seq, frame, off, len);
             channel.SpatialReceived += OnSpatialPayload;
             channel.RoundTripMeasured += rtt => { Latency = rtt; ReportLatency(); };
-            channel.Failed += reason => ChannelDegraded?.Invoke("udp: " + reason);
+            channel.Failed += reason =>
+            {
+                bool wasCarrying;
+                lock (_udpLock)
+                {
+                    if (epoch != _udpEpoch) return; // that room was left already
+                    wasCarrying = ReferenceEquals(_udp, channel);
+                    if (wasCarrying) _udp = null;
+                }
+                if (wasCarrying)
+                {
+                    // It was working and died (network change): ask for one fresh attempt. If that
+                    // fails too, the relay's next renewed token tries again.
+                    channel.Dispose();
+                    RequestToken();
+                }
+                ChannelDegraded?.Invoke("udp: " + reason);
+            };
 
             try
             {
-                bool ok = await channel.BindAsync(host, port, _udpToken!, _room, _config.PeerId,
+                bool ok = await channel.BindAsync(host, port, _udpToken!, room, _config.PeerId,
                     CodecName, _config.OpusFrameMilliseconds, _config.EnableSpatialAudio,
                     TimeSpan.FromSeconds(_config.UdpHandshakeTimeoutSeconds)).ConfigureAwait(false);
 
+                bool current;
+                lock (_udpLock)
+                {
+                    current = epoch == _udpEpoch;
+                    ok = ok && current && channel.IsBound;
+                    if (ok) _udp = channel;
+                }
+
                 if (ok)
                 {
-                    _udp = channel;
                     Interlocked.Exchange(ref _udpOutageAnnounced, 0); // re-armed for the next outage
                 }
                 else
                 {
                     channel.Dispose();
-                    if (required) ReportUdpOutage("handshake to " + host + ":" + port + " did not complete");
+                    if (required && current) ReportUdpOutage("handshake to " + host + ":" + port + " did not complete");
                 }
             }
             catch (Exception ex)
@@ -293,6 +353,18 @@ namespace Callum.Voice
                 channel.Dispose();
                 if (required) ReportUdpOutage("bind to " + host + ":" + port + " threw " + ex.Message);
             }
+            finally
+            {
+                lock (_udpLock) if (_bindingEpoch == epoch) _bindingEpoch = 0;
+            }
+        }
+
+        async void RequestToken()
+        {
+            var send = _sendControl;
+            if (send == null) return;
+            try { await send("{\"type\":\"udp_token_refresh\"}").ConfigureAwait(false); }
+            catch (Exception) { /* the control connection reports its own failure */ }
         }
 
         /// <summary>
@@ -364,7 +436,8 @@ namespace Callum.Voice
         {
             if (count <= 0) return;
 
-            if (_encoder is null)
+            // The room decides what arrives, whatever this client is able to send.
+            if (_roomCodec != CallumProtocol.CodecOpus)
             {
                 int samples = count / 2;
                 if (samples == 0) return;
@@ -418,6 +491,13 @@ namespace Callum.Voice
 
             if (_encoder is null)
             {
+                if (_roomCodec == CallumProtocol.CodecOpus)
+                {
+                    // PCM in an Opus room would be noise to every other peer.
+                    if (Interlocked.Exchange(ref _codecMismatchAnnounced, 1) == 0)
+                        ChannelDegraded?.Invoke("the room uses opus and UseOpus is off; microphone not transmitted");
+                    return true;
+                }
                 var bytes = new byte[samples.Length * 2];
                 Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
                 await EmitAsync(bytes, 0, bytes.Length, sendOverWebSocket).ConfigureAwait(false);
@@ -560,7 +640,7 @@ namespace Callum.Voice
 
         public void Dispose()
         {
-            Interlocked.Exchange(ref _udp, null)?.Dispose();
+            CloseUdp();
             _encoder?.Dispose();
             _encoder = null;
             ClearPeers();

@@ -52,6 +52,10 @@
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
 
+	<ItemGroup>
+		<Compile Remove="tests/**" />
+	</ItemGroup>
+
 	<!-- Opus HD codec + in-band FEC, pure managed so it works on MAUI, Unity (Mono & IL2CPP) and netstandard. -->
 	<ItemGroup>
 		<PackageReference Include="Concentus" Version="2.2.3" />

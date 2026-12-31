@@ -938,7 +938,7 @@ public class VoiceChatManager : MonoBehaviour
 | `Server` | `string` | — | Server address (e.g., `callem.cloudfort.ir`) |
 | `ApiKey` | `string` | — | API key (`vc_live_...`) |
 | `PeerId` | `string` | — | Unique peer identifier |
-| `UseTls` | `bool?` | `null` | Use WSS (`null` = auto-detect) |
+| `UseTls` | `bool?` | `null` | `null` = WSS, except for `localhost`, `*.local` and bare IP addresses. Set `false` for a plain relay behind a domain name |
 | `SampleRate` | `int` | `48000` | Audio sample rate (Hz) |
 | `AutoReconnect` | `bool` | `true` | Auto reconnect on disconnect |
 | `MaxReconnectAttempts` | `int` | `5` | Maximum reconnect attempts |
