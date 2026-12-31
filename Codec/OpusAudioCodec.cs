@@ -144,6 +144,13 @@ namespace Callum.Voice.Codec
         /// <summary>Sequence numbers that never arrived on this stream.</summary>
         public long LostFrames { get; private set; }
 
+        /// <summary>
+        /// Packets that reached the codec and could not be decoded at all. Counted, not
+        /// thrown: an unreadable packet is one gap in a stream, and letting it escape the
+        /// decode call would end the whole receive path instead of one frame of it.
+        /// </summary>
+        public long RejectedPackets { get; private set; }
+
         public OpusFrameDecoder(int sampleRate = 48000, int frameMilliseconds = 20)
         {
             FrameSamples = sampleRate / 1000 * frameMilliseconds;
@@ -171,8 +178,7 @@ namespace Callum.Voice.Codec
                     // the encoder was asked to carry. The rest is plain concealment, and
                     // a long outage stops at the cap: seconds of synthesised audio sounds
                     // worse than one acknowledged gap.
-                    int produced = i == 0 ? DecodeFec(payload, offset, count) : 0;
-                    if (produced <= 0) produced = _decoder.Decode(null, 0, 0, _pcm, 0, FrameSamples, false);
+                    int produced = i == 0 ? DecodeFec(payload, offset, count) : Conceal();
                     if (produced > 0) ConcealedFrames++;
                     output.AddRange(ToSampleArray(_pcm, produced));
                 }
@@ -180,11 +186,37 @@ namespace Callum.Voice.Codec
 
             // Capacity, not FrameSamples: a peer may negotiate 40 or 60 ms frames, and
             // asking for one 20 ms frame out of that packet throws the rest away.
-            int samples = _decoder.Decode(payload, offset, count, _pcm, 0, _pcm.Length, false);
-            output.AddRange(ToSampleArray(_pcm, samples));
+            try
+            {
+                int samples = _decoder.Decode(payload, offset, count, _pcm, 0, _pcm.Length, false);
+                output.AddRange(ToSampleArray(_pcm, samples));
+            }
+            catch (OpusException)
+            {
+                // One packet the codec cannot read, not one dead session: the sequence
+                // number still advances so the sender's stream is not misread as lost.
+                RejectedPackets++;
+            }
 
             _lastSeq = seq;
             return output.ToArray();
+        }
+
+        /// <summary>
+        /// Ask the codec for a frame of comfort audio to cover a gap. A decoder with no
+        /// history refuses rather than returning nothing, so it is counted as a gap that
+        /// stayed open.
+        /// </summary>
+        int Conceal()
+        {
+            try
+            {
+                return _decoder.Decode(null, 0, 0, _pcm, 0, FrameSamples, false);
+            }
+            catch (OpusException)
+            {
+                return 0;
+            }
         }
 
         /// <summary>

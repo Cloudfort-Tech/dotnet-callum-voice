@@ -75,6 +75,14 @@ public sealed class AudioEngine : IAudioEngine
     // Volume
     private float _volume = 1.0f;
 
+    /// <summary>
+    /// Loudspeaker preference, applied when the track exists. Null means the host has not
+    /// chosen: Android routes MODE_IN_COMMUNICATION to the earpiece, which reads as "no
+    /// audio comes back" on a phone nobody is holding to their ear, so the default is the
+    /// loudspeaker and the host can still ask for the earpiece.
+    /// </summary>
+    private bool? _speakerPreferred;
+
     public event Action<short[]>? AudioCaptured;
     public event Action<string>? ErrorOccurred;
 
@@ -236,6 +244,11 @@ public sealed class AudioEngine : IAudioEngine
                 int max = am.GetStreamMaxVolume(Android.Media.Stream.VoiceCall);
                 int target = (int)(max * 0.8f);
                 if (target > 0) am.SetStreamVolume(Android.Media.Stream.VoiceCall, target, 0);
+
+                // The output device is chosen on the track itself, so it can only be applied
+                // once the track exists: a SetSpeakerphoneOn() issued before the room was
+                // joined used to be dropped, and with no call made Android kept the earpiece.
+                ApplyOutputRouting(am);
             }
         }
         catch { }
@@ -247,9 +260,10 @@ public sealed class AudioEngine : IAudioEngine
     private void PlaybackLoop()
     {
         var mixBuffer = new short[MixSamples];
-        // Jitter pre-buffer: accumulate audio before first write
-        int warmupFrames = JitterFrames * 4; // ~320 ms
-        float peerScale = 1.0f;
+        var peerBuffer = new short[MixSamples];
+        // Jitter pre-buffer, in samples: PeerRing.Available counts samples, so the threshold
+        // this replaces was written in frames and opened on a fraction of one frame.
+        int warmupSamples = FrameSamples * JitterFrames; // 80 ms of audio before the first write
 
         try
         {
@@ -259,38 +273,42 @@ public sealed class AudioEngine : IAudioEngine
                 bool hasData = false;
 
                 // Accumulate enough audio before starting (jitter pre-buffer)
-                if (warmupFrames > 0)
+                if (warmupSamples > 0)
                 {
                     int totalAvailable = 0;
                     foreach (var ring in _peerQueues.Values)
                         totalAvailable += ring.Available;
-                    if (totalAvailable < warmupFrames)
+                    if (totalAvailable < warmupSamples)
                     {
                         // Write silence while waiting for jitter buffer to fill
                         _player!.Write(mixBuffer, 0, mixBuffer.Length);
                         Thread.Sleep(10);
                         continue;
                     }
-                    warmupFrames = 0; // pre-buffer satisfied
+                    warmupSamples = 0; // pre-buffer satisfied
                 }
 
                 int peerCount = _peerQueues.Count;
                 if (peerCount > 0)
                 {
-                    // Scale down when mixing multiple peers to prevent clipping
-                    peerScale = Math.Min(1.0f, 0.8f / peerCount);
+                    // Scale each stream so N peers summed stay inside the sample range.
+                    float scale = peerCount > 1 ? Math.Min(1.0f, 0.8f / peerCount) : 1.0f;
 
                     foreach (var ring in _peerQueues.Values)
                     {
-                        int read = ring.Read(mixBuffer, MixSamples);
-                        if (read > 0) hasData = true;
-                    }
-
-                    // Apply volume scaling to prevent clipping with multiple peers
-                    if (peerCount > 1)
-                    {
-                        for (int i = 0; i < mixBuffer.Length; i++)
-                            mixBuffer[i] = (short)(mixBuffer[i] * peerScale);
+                        // Read into a scratch buffer and add it in. Read() fills its
+                        // destination from index 0, so taking every peer straight into
+                        // mixBuffer left only the last one audible: a "mix" that dropped
+                        // all the others rather than summing them.
+                        int read = ring.Read(peerBuffer, MixSamples);
+                        if (read <= 0) continue;
+                        hasData = true;
+                        for (int i = 0; i < read; i++)
+                        {
+                            int mixed = mixBuffer[i] + (int)(peerBuffer[i] * scale);
+                            mixBuffer[i] = (short)(mixed > short.MaxValue ? short.MaxValue
+                                              : mixed < short.MinValue ? short.MinValue : mixed);
+                        }
                     }
                 }
 
@@ -344,6 +362,10 @@ public sealed class AudioEngine : IAudioEngine
 
     public void SetSpeakerphoneOn(bool on)
     {
+        // Remembered even before a track exists: StartPlayback applies the stored choice, so
+        // a host that picks the route while connecting does not have it silently dropped.
+        _speakerPreferred = on;
+
         try
         {
             var ctx = Android.App.Application.Context;
@@ -356,41 +378,46 @@ public sealed class AudioEngine : IAudioEngine
             // Use ONLY AudioTrack.SetPreferredDevice for routing.
             // Do NOT call Java setSpeakerphoneOn() — it destroys and recreates
             // the AudioTrack, losing the preferred device setting.
-            if (_player is not null && Build.VERSION.SdkInt >= BuildVersionCodes.M)
-            {
-                var outputDevices = am.GetDevices(GetDevicesTargets.Outputs);
-                AudioDeviceInfo? targetDevice = null;
-
-                foreach (var dev in outputDevices)
-                {
-                    if (on && (int)dev.Type == 2) // TYPE_BUILT_IN_SPEAKER
-                    {
-                        targetDevice = dev;
-                        break;
-                    }
-                    if (!on && (int)dev.Type == 1) // TYPE_BUILT_IN_EARPIECE
-                    {
-                        targetDevice = dev;
-                        break;
-                    }
-                }
-
-                if (targetDevice is not null)
-                {
-                    bool ok = _player.SetPreferredDevice(targetDevice);
-                    Log($"SetPreferredDevice type={(int)targetDevice.Type} result={ok}");
-                }
-                else
-                {
-                    Log($"No device found for type={(on ? 2 : 1)}");
-                }
-            }
+            ApplyOutputRouting(am);
 
             Log($"Speakerphone {(on ? "ON (loudspeaker)" : "OFF (earpiece)")}");
         }
         catch (Exception ex)
         {
             ErrorOccurred?.Invoke($"SetSpeakerphone failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Aim the live track at the loudspeaker or the earpiece. MODE_IN_COMMUNICATION routes to
+    /// the earpiece unless the app says otherwise, which is why a call sounds dead on a phone
+    /// lying on a table; the loudspeaker is therefore the default and the host can override it.
+    /// </summary>
+    void ApplyOutputRouting(AudioManager am)
+    {
+        bool speaker = _speakerPreferred ?? true;
+
+        // SetPreferredDevice only exists from API 23 and only on a built track. The Java
+        // setSpeakerphoneOn() is deliberately not used: it recreates the AudioTrack, which
+        // drops this preference and the buffered audio with it.
+        if (_player is null || Build.VERSION.SdkInt < BuildVersionCodes.M) return;
+
+        AudioDeviceInfo? targetDevice = null;
+        foreach (var dev in am.GetDevices(GetDevicesTargets.Outputs))
+        {
+            int type = (int)dev.Type;
+            if (speaker && type == 2) { targetDevice = dev; break; }        // TYPE_BUILT_IN_SPEAKER
+            if (!speaker && type == 1) { targetDevice = dev; break; }       // TYPE_BUILT_IN_EARPIECE
+        }
+
+        if (targetDevice is not null)
+        {
+            bool ok = _player.SetPreferredDevice(targetDevice);
+            Log($"SetPreferredDevice type={(int)targetDevice.Type} result={ok}");
+        }
+        else
+        {
+            Log($"No output device found for type={(speaker ? 2 : 1)}");
         }
     }
 

@@ -125,6 +125,8 @@ namespace Callum.Voice
         public event Action<string, float, float, float>? PeerPositionChanged;
         /// <summary>The relay refused the v2 upgrade or the data plane failed.</summary>
         public event Action<string>? ChannelDegraded;
+        /// <summary>The room members the relay named in its handshake / room-switch answer.</summary>
+        public event Action<string[]>? PeersAnnounced;
 
         public void SetRoom(string roomId)
         {
@@ -200,6 +202,14 @@ namespace Callum.Voice
                 case "hello_ack":
                 case "join_ack":
                     if (msg.Has("codec")) ConfigureRoom(msg.GetString("codec"));
+                    // The relay names the room's members in this answer. Without it a peer
+                    // only becomes visible once its audio arrives, so a room where nobody is
+                    // talking reads as "no peers" on .NET while a browser lists them fine.
+                    // An ack that answers a room this client already left must not repopulate
+                    // the list, so the room it echoes is checked when it carries one.
+                    if (!string.IsNullOrEmpty(_room) && (!msg.Has("room") || msg.GetString("room") == _room))
+                        PeersAnnounced?.Invoke(msg.GetStringArray("peers"));
+                    if (!string.IsNullOrEmpty(_udpToken)) _binding = TryBindUdpAsync();
                     return true;
 
                 case "pong":
@@ -626,6 +636,17 @@ namespace Callum.Voice
         /// <summary>Per-peer gains for a source position, used to place a stream in the field.</summary>
         public SpatialGains GainsFor(float x, float y, float z, float sourceGain = 1f)
             => _field.GainsFor(x, y, z, sourceGain);
+
+        /// <summary>Arriving packets the codec could not read at all, summed across peers.</summary>
+        public long CorruptFrames
+        {
+            get
+            {
+                long corrupt = 0;
+                foreach (var decoder in _decoders.Values) corrupt += decoder.RejectedPackets;
+                return corrupt;
+            }
+        }
 
         public void ForgetPeer(string peerId)
         {

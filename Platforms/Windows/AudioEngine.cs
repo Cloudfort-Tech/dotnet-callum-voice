@@ -153,7 +153,7 @@ public sealed class AudioEngine : IAudioEngine
 
         var format = CreateWaveFormat(_sampleRate);
         int hr = _captureClient.Initialize(AudioClientShareMode.Shared,
-            AudioClientStreamFlags.EventCallback,
+            AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultLinked,
             BufferDurationMs * 10_000, 0, ref format, Guid.Empty);
 
         if (hr < 0)
@@ -168,7 +168,7 @@ public sealed class AudioEngine : IAudioEngine
             CoTaskMemFree(mixPtr);
 
             hr = _captureClient.Initialize(AudioClientShareMode.Shared,
-                AudioClientStreamFlags.EventCallback,
+                AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultLinked,
                 BufferDurationMs * 10_000, 0, ref format, Guid.Empty);
             if (hr < 0) throw new COMException("IAudioClient.Initialize (capture)", hr);
         }
@@ -296,7 +296,7 @@ public sealed class AudioEngine : IAudioEngine
 
         var format = CreateWaveFormat(_sampleRate);
         int hr = _renderClient.Initialize(AudioClientShareMode.Shared,
-            AudioClientStreamFlags.EventCallback,
+            AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultLinked,
             BufferDurationMs * 10_000, 0, ref format, Guid.Empty);
 
         if (hr < 0)
@@ -310,7 +310,7 @@ public sealed class AudioEngine : IAudioEngine
             CoTaskMemFree(mixPtr);
 
             hr = _renderClient.Initialize(AudioClientShareMode.Shared,
-                AudioClientStreamFlags.EventCallback,
+                AudioClientStreamFlags.EventCallback | AudioClientStreamFlags.AutoConvertPcm | AudioClientStreamFlags.SrcDefaultLinked,
                 BufferDurationMs * 10_000, 0, ref format, Guid.Empty);
             if (hr < 0) throw new COMException("IAudioClient.Initialize (render)", hr);
         }
@@ -458,6 +458,12 @@ public sealed class AudioEngine : IAudioEngine
     private enum AudioClientStreamFlags : uint
     {
         EventCallback = AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        // Shared mode otherwise rejects a client format that differs from the
+        // device mix format (usually float/stereo). AUTOCONVERTPCM + SRC_DEFAULT
+        // make WASAPI resample the 16-bit mono stream we request instead of
+        // returning AUDCLNT_E_UNSUPPORTED_FORMAT, which silently killed capture.
+        SrcDefaultLinked = 0x10000000,
+        AutoConvertPcm = 0x80000000,
     }
 
     private enum CLSCTX : uint { CLSCTX_INPROC_SERVER = 0x1 }

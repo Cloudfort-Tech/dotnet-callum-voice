@@ -25,7 +25,10 @@ public sealed class VoiceClient : IDisposable
     private VoiceClientState _state = VoiceClientState.Disconnected;
     private string? _currentRoom;
     private bool _micEnabled;
-    private bool _speakerEnabled;
+    // The loudspeaker is the mobile default (iOS sets DefaultToSpeaker, the Android engine
+    // aims its AudioTrack at the built-in speaker), so the state starts there and the first
+    // toggle is a real change instead of a no-op.
+    private bool _speakerEnabled = true;
     private int _reconnectAttempts;
     // Counts connections: work that carries an older number belongs to a socket that was
     // already given up on and must not touch the current one.
@@ -43,6 +46,9 @@ public sealed class VoiceClient : IDisposable
     // ── Peer tracking ───────────────────────────────────────────
     private readonly ConcurrentDictionary<string, PeerState> _peers = new();
     private Timer? _speakingTimer;
+    private long _inboundFaults;
+    private long _framesReceived;
+    private long _lastFrameTicks;
 
     // ── Events ──────────────────────────────────────────────────
     public event Action? Connected;
@@ -102,8 +108,23 @@ public sealed class VoiceClient : IDisposable
         channel.PcmReady += HandlePeerAudio;
         channel.PeerPositionChanged += OnPeerPositionChanged;
         channel.ChannelDegraded += reason => TransportDegraded?.Invoke(reason);
+        channel.PeersAnnounced += AnnouncePeers;
         _v2 = channel;
         previous?.Dispose();
+    }
+
+    /// <summary>
+    /// Register the room members the relay named in its handshake or room-switch answer.
+    /// A peer that has not spoken yet is still in the room, and a client that only lists
+    /// the streams it can hear tells the user the call never connected.
+    /// </summary>
+    private void AnnouncePeers(string[] peerIds)
+    {
+        foreach (var peerId in peerIds)
+        {
+            if (string.IsNullOrEmpty(peerId) || peerId == _config.PeerId) continue;
+            if (_peers.TryAdd(peerId, new PeerState(peerId))) PeerJoined?.Invoke(peerId);
+        }
     }
 
     // ────────────────────────────────────────────────────────────
@@ -419,8 +440,8 @@ public sealed class VoiceClient : IDisposable
                 }
                 if (id != Volatile.Read(ref _connectionId)) break;
 
-                if (type == WebSocketMessageType.Text) HandleControlMessage(Encoding.UTF8.GetString(data.ToArray()));
-                else HandleBinaryMessage(data.ToArray());
+                if (type == WebSocketMessageType.Text) HandleControlSafely(Encoding.UTF8.GetString(data.ToArray()));
+                else HandleBinarySafely(data.ToArray());
             }
         }
         catch (OperationCanceledException) { /* expected on disconnect */ }
@@ -451,6 +472,55 @@ public sealed class VoiceClient : IDisposable
         RaiseError(new InvalidOperationException(
             $"Could not join room '{room}': {msg.GetString("error") ?? "refused"}"));
         return true;
+    }
+
+    /// <summary>
+    /// Dispatch one control message without letting it end the connection. A malformed
+    /// frame, a JSON shape this client does not know, or an exception from a handler has
+    /// to cost one message: escaping here stops the loop while the socket stays open, so
+    /// the microphone keeps transmitting and inbound audio never returns for the rest of
+    /// the call — with nothing logged.
+    /// </summary>
+    private void HandleControlSafely(string json)
+    {
+        try { HandleControlMessage(json); }
+        catch (Exception ex) { ReportInboundFault(ex); }
+    }
+
+    private void HandleBinarySafely(byte[] data)
+    {
+        try { HandleBinaryMessage(data); }
+        catch (Exception ex) { ReportInboundFault(ex); }
+    }
+
+    private void ReportInboundFault(Exception ex)
+    {
+        Interlocked.Increment(ref _inboundFaults);
+        RaiseError(ex);
+    }
+
+    /// <summary>Control messages the client could not handle without ending the call.</summary>
+    public long InboundFaults => Interlocked.Read(ref _inboundFaults);
+
+    /// <summary>
+    /// Audio frames delivered to playback since this client was created, on whichever
+    /// carrier is running. Counted where the sample stream is handed to the engine, so a
+    /// frame that failed to decode or a refused UDP send is not silently included.
+    /// </summary>
+    public long FramesReceived => Interlocked.Read(ref _framesReceived);
+
+    /// <summary>
+    /// When the last inbound audio frame arrived, or null if none ever did. A caller
+    /// comparing this against a timer interval is what separates a dead receive path
+    /// from an idle room — the two look identical from the speaking events.
+    /// </summary>
+    public DateTime? LastFrameAt
+    {
+        get
+        {
+            long ticks = Interlocked.Read(ref _lastFrameTicks);
+            return ticks == 0 ? null : new DateTime(ticks, DateTimeKind.Utc);
+        }
     }
 
     private void HandleControlMessage(string json)
@@ -514,6 +584,13 @@ public sealed class VoiceClient : IDisposable
 
     private void HandlePeerAudio(string peerId, short[] samples)
     {
+        // Stamped before anything can return: this is the one funnel every inbound
+        // path passes through (v1 PCM, v2 over WebSocket, v2 over UDP), so these two
+        // counters are what a caller uses to tell "audio stopped arriving" apart from
+        // "nobody is talking" — which the speaking events alone cannot do.
+        Interlocked.Increment(ref _framesReceived);
+        Interlocked.Exchange(ref _lastFrameTicks, DateTime.UtcNow.Ticks);
+
         if (!_peers.ContainsKey(peerId))
         {
             _peers[peerId] = new PeerState(peerId);
@@ -662,6 +739,13 @@ public sealed class VoiceClient : IDisposable
 
     /// <summary>Gap frames the decoder filled, from in-band FEC where the sender carried it.</summary>
     public long FramesConcealed => _v2?.FramesConcealed ?? 0;
+
+    /// <summary>
+    /// Arriving Opus packets the codec could not read. Non-zero with a live peer means the
+    /// frames are reaching this client and failing to decode — a codec or sample-rate
+    /// mismatch, not a silent microphone.
+    /// </summary>
+    public long CorruptFrames => _v2?.CorruptFrames ?? 0;
 
     /// <summary>Force the noise gate open or closed at runtime (default follows <see cref="VoiceConfig.EnableNoiseGate"/>).</summary>
     public void SetNoiseGateEnabled(bool enabled)

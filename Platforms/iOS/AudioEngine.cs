@@ -190,20 +190,24 @@ public sealed class AudioEngine : IAudioEngine
     {
         try
         {
-            // Jitter pre-buffer: accumulate audio before starting playback
-            int warmupFrames = 8; // ~160 ms at 20ms per frame
-            while (_playbackRunning && warmupFrames > 0)
+            // Jitter pre-buffer, in samples: PeerRing.Available counts samples, so the threshold
+            // this replaces (8) opened the moment 8 samples existed — 0.17 ms of audio — and gave
+            // the stream no jitter cover. Bounded so a quiet room still starts playback.
+            int warmupSamples = PlaybackFrameCount * 4; // 80 ms
+            DateTime warmupDeadline = DateTime.UtcNow.AddMilliseconds(400);
+            while (_playbackRunning && warmupSamples > 0)
             {
                 int totalAvailable = 0;
                 foreach (var ring in _peerRings.Values)
                     totalAvailable += ring.Available;
-                if (totalAvailable >= warmupFrames)
+                if (totalAvailable >= warmupSamples || DateTime.UtcNow >= warmupDeadline)
                     break;
                 Thread.Sleep(10);
             }
 
             _playerNode?.Play();
             var mixBuffer = new short[PlaybackFrameCount];
+            var peerBuffer = new short[PlaybackFrameCount];
 
             while (_playbackRunning)
             {
@@ -212,19 +216,23 @@ public sealed class AudioEngine : IAudioEngine
                 bool hasData = false;
 
                 int peerCount = _peerRings.Count;
-                float peerScale = peerCount > 1 ? Math.Min(1.0f, 0.8f / peerCount) : 1.0f;
+                // Scale each stream so N peers summed stay inside the sample range.
+                float scale = peerCount > 1 ? Math.Min(1.0f, 0.8f / peerCount) : 1.0f;
 
                 foreach (var ring in _peerRings.Values)
                 {
-                    int read = ring.Read(mixBuffer, PlaybackFrameCount);
-                    if (read > 0) hasData = true;
-                }
-
-                // Apply volume scaling to prevent clipping with multiple peers
-                if (peerCount > 1)
-                {
-                    for (int i = 0; i < mixBuffer.Length; i++)
-                        mixBuffer[i] = (short)(mixBuffer[i] * peerScale);
+                    // Read into a scratch buffer and add it in. Read() fills its destination
+                    // from index 0, so taking every peer straight into mixBuffer left only the
+                    // last one audible: a "mix" that dropped all the others.
+                    int read = ring.Read(peerBuffer, PlaybackFrameCount);
+                    if (read <= 0) continue;
+                    hasData = true;
+                    for (int i = 0; i < read; i++)
+                    {
+                        int mixed = mixBuffer[i] + (int)(peerBuffer[i] * scale);
+                        mixBuffer[i] = (short)(mixed > short.MaxValue ? short.MaxValue
+                                          : mixed < short.MinValue ? short.MinValue : mixed);
+                    }
                 }
 
                 // Create PCM buffer in float32 format
